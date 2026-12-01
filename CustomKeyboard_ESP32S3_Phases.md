@@ -134,7 +134,7 @@ Unverified: step 1 has **not** been built with real ESP-IDF or run on the board;
 |---|---|---|
 | 0 | Decisions & hardware | **COMPLETED** (Option A selected: Edge pins D0-D10 + underside pads GPIO39-42 for 14 matrix lines) |
 | 1 | USB HID bring-up (BOOT button types `a`) | **VERIFIED & WORKING** (ESP-IDF v5.1, on-device test confirmed XIAO ESP32-S3 types 'a' on BOOT press; fixed TinyUSB suspend callback Kconfig guards and `ESP_ERR_INVALID_STATE` compatibility) |
-| 2 | Matrix scanner | not started |
+| 2 | Matrix scanner | **BUILT & COMPILED** (matrix.c/h with 4x10 scan, 2 ms period, 5 ms debounce, FreeRTOS queue; test consumer in main.c sends test keycodes per key position) |
 | 3 | Keymap generator + validation | not started (can run in parallel with 2, no hardware needed) |
 | 4 | Core engine: typing, long press, modifiers, layers | not started |
 | 5 | Media, function combos, system actions | not started |
@@ -178,6 +178,13 @@ Unverified: step 1 has **not** been built with real ESP-IDF or run on the board;
 **Acceptance:** each of the 40 positions produces exactly one press and one release event; no ghost events when pressing 3 keys at once (diodes present) ; scan period measured and logged; works with USB attached and idle.
 **Pitfalls:** diode direction; expander I2C speed (400 kHz, read both ports in one transfer); GPIO3 strapping; floating columns without pulls.
 **Kickoff prompt:** "Phase 2: implement matrix.c for my pin table [paste] with debounce and an event queue; polarity is [active-high pull-down | active-low pull-up]."
+
+**Status: ✅ BUILT & COMPILED**
+- `matrix.h` / `matrix.c` created with 4x10 scan (rows: GPIO 1-4/D0-D3, cols: GPIO 5,6,43,44,7,8,9,39,40,41)
+- Scan period: 2 ms, Debounce: 5 ms, FreeRTOS queue depth 20
+- Test consumer in `main.c` logs events and sends test HID keycodes (different modifiers per row)
+- Build successful: `custom_keyboard.bin` 0x3a0f0 bytes (77% free)
+- **Next:** Flash and verify on hardware with physical matrix
 
 ### Phase 3 - Keymap generator + validation (no hardware)
 **Goal:** turn the Python key data into C tables and catch data bugs at build time.
