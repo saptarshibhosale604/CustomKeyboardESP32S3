@@ -2,6 +2,20 @@
 
 Port of the Raspberry Pi 5 CustomKeyboard (Python/HID gadget) to **Seeed XIAO ESP32-S3** using **ESP-IDF (C)** with `esp_tinyusb`.
 
+## Target Hardware: Seeed XIAO ESP32-S3
+
+| Detail | Specification |
+|--------|---------------|
+| **MCU** | Espressif ESP32-S3 (Xtensa® dual-core 32-bit LX7, up to 240 MHz) |
+| **USB** | Native USB 1.1 OTG (Full Speed) — GPIO 19 (D-), GPIO 20 (D+) |
+| **Flash** | 8 MB (standard XIAO variant) |
+| **PSRAM** | 8 MB (on ESP32-S3R8 variant) |
+| **Form Factor** | XIAO (thumb-drive size, 21 × 17.5 mm) |
+| **Edge GPIOs** | 11 (D0–D10) |
+| **Underside Pads** | 4 (GPIO 39, 40, 41, 42) |
+| **Boot Button** | GPIO 0 (active low) |
+| **User LED** | GPIO 21 |
+
 ## Project Structure
 
 ```
