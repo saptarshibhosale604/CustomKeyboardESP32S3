@@ -1,11 +1,13 @@
 # ESP-IDF Build System
 build/
+build_dbg/
 managed_components/
 dependencies.lock
 
 # ESP-IDF Configuration (generated)
 sdkconfig
 sdkconfig.old
+sdkconfig.dbg
 
 # Keep sdkconfig.defaults - this IS version controlled
 # sdkconfig.defaults

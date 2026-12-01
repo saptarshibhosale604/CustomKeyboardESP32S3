@@ -1,5 +1,9 @@
 // Phase 2: Matrix Scanner Integration Test
-// Scans 4x10 matrix, logs events, and types a test character per key press
+// Scans 4x10 matrix, logs events, and (HID build only) types a test character per key press.
+//
+// Two builds:
+//   HID build   : normal. TinyUSB owns the USB port; keys type test characters.
+//   Debug build : -DCKB_NO_USB=1. TinyUSB is NOT started; read logs with `idf.py monitor`.
 
 #include <stdbool.h>
 #include "esp_log.h"
@@ -8,17 +12,21 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "hid_transport.h"
+#include "matrix.h"
+
+#ifndef CKB_NO_USB
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "usb_descriptors.h"
-#include "hid_transport.h"
-#include "matrix.h"
+#endif
 
 static const char *TAG = "ckb";
 
 #define BOOT_BUTTON_GPIO   GPIO_NUM_0     // XIAO ESP32-S3 BOOT button, active low
 
-// Test keycodes for each column (row determines modifier for variety)
+#ifndef CKB_NO_USB
+// Test keycodes for each position (row determines modifier for variety)
 static const uint8_t test_keycodes[MATRIX_ROWS][MATRIX_COLS] = {
     // Row 0: plain keys a-j
     {0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D},
@@ -45,6 +53,7 @@ static void usb_event_cb(tinyusb_event_t *event, void *arg)
     default: break;
     }
 }
+#endif // !CKB_NO_USB
 
 // Matrix event consumer task
 static void matrix_consumer_task(void *arg)
@@ -63,8 +72,10 @@ static void matrix_consumer_task(void *arg)
     while (1) {
         if (xQueueReceive(queue, &evt, portMAX_DELAY)) {
             ESP_LOGI(TAG, "Key event: row=%d col=%d %s @ %lu ms",
-                     evt.row, evt.col, evt.pressed ? "PRESS" : "RELEASE", evt.timestamp);
+                     evt.row, evt.col, evt.pressed ? "PRESS" : "RELEASE",
+                     (unsigned long)evt.timestamp);
 
+#ifndef CKB_NO_USB
             if (evt.pressed && evt.row < MATRIX_ROWS && evt.col < MATRIX_COLS) {
                 uint8_t keycode = test_keycodes[evt.row][evt.col];
                 uint8_t mods = 0;
@@ -80,12 +91,14 @@ static void matrix_consumer_task(void *arg)
                     ESP_LOGW(TAG, "  -> Failed to send (host not ready or endpoint busy)");
                 }
             }
+#endif
         }
     }
 }
 
 void app_main(void)
 {
+#ifndef CKB_NO_USB
     // Initialize TinyUSB HID
     tinyusb_config_t tusb_cfg = TINYUSB_DEFAULT_CONFIG();
     tusb_cfg.descriptor.device            = &usb_device_desc;
@@ -94,8 +107,12 @@ void app_main(void)
     tusb_cfg.descriptor.full_speed_config = usb_config_desc;
     tusb_cfg.event_cb                     = usb_event_cb;
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
+    ESP_LOGI(TAG, "=== Phase 2: Matrix Scanner Test (HID build) ===");
+#else
+    ESP_LOGI(TAG, "=== Phase 2: Matrix Scanner Test (DEBUG build, no USB HID) ===");
+#endif
 
-    // Keep BOOT button for manual testing (types 'a')
+    // BOOT button: types 'a' in the HID build, just logs in the debug build
     const gpio_config_t btn = {
         .pin_bit_mask = 1ULL << BOOT_BUTTON_GPIO,
         .mode         = GPIO_MODE_INPUT,
@@ -103,23 +120,22 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(gpio_config(&btn));
 
-    ESP_LOGI(TAG, "=== Phase 2: Matrix Scanner Test ===");
-    ESP_LOGI(TAG, "BOOT button still types 'a'");
-    ESP_LOGI(TAG, "Matrix keys will type test characters per position");
-
     // Start matrix consumer task
     xTaskCreate(matrix_consumer_task, "matrix_consumer", 4096, NULL, 4, NULL);
 
-    // Main loop: BOOT button test (from Phase 1)
     bool was_down = false;
     while (true) {
         bool down = (gpio_get_level(BOOT_BUTTON_GPIO) == 0);
         if (down && !was_down) {
+#ifndef CKB_NO_USB
             if (hid_keyboard_tap(0, 0x04)) { // 'a'
                 ESP_LOGI(TAG, "BOOT: sent 'a'");
             } else {
                 ESP_LOGW(TAG, "BOOT: not sent");
             }
+#else
+            ESP_LOGI(TAG, "BOOT pressed");
+#endif
         }
         was_down = down;
         vTaskDelay(pdMS_TO_TICKS(10));

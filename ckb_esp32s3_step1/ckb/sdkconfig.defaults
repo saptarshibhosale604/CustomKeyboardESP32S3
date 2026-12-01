@@ -4,3 +4,6 @@ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 
 # esp_tinyusb: compile in one HID interface (our composite kbd+mouse+media descriptor)
 CONFIG_TINYUSB_HID_COUNT=1
+
+# 1 ms RTOS tick (default is 10 ms). Needed so pdMS_TO_TICKS(2) is not 0 in the matrix task.
+CONFIG_FREERTOS_HZ=1000

@@ -34,15 +34,16 @@ Rules that apply to every phase:
 
 | Item | Value | Status |
 |---|---|---|
-| Phase 0 Resolution | Row/Column Pin Map (Option A: Edge + Underside pads) | **Rows (Outputs):** GPIO 1, 2, 3, 4 (D0-D3)<br>**Columns (Inputs with Pull-Down):** GPIO 5, 6, 43, 44, 7, 8, 9, 39, 40, 41 (D4-D10 + Underside Pads GPIO39-41) |
+| Phase 0 Resolution | Row/Column Pin Map (Option A: Edge + Underside pads) | **Rows (Outputs):** GPIO 1, 2, 3, 4 (D0-D3)<br>**Columns (Inputs with Pull-Down):** GPIO 5, 42, 43, 44, 7, 8, 9, 39, 40, 41 (D4, Underside Pad GPIO42, D6-D10 + Underside Pads GPIO39-41) |
 | USB | the single USB-C is native USB (GPIO19 = D-, GPIO20 = D+); no UART bridge | verified (Espressif docs) |
 | Edge GPIOs | **11** (D0-D10) | verified (Seeed wiki) |
 | Extra pads | underside pads incl. GPIO39-GPIO42 | verified (esp32.co.uk summary) - check before soldering |
 | BOOT button / user LED | GPIO0 / GPIO21 (LED polarity may be inverted) | from Seeed pages - verify |
 | D0-D10 -> GPIO map | D0=1, D1=2, D2=3, D3=4, D4=5, D5=6, D6=43, D7=44, D8=7, D9=8, D10=9 | **from memory - verify against Seeed pinout before wiring** |
+| **Actual Column Pin Map (Phase 2 verified)** | **Col 0:** GPIO 5 (D4)<br>**Col 1:** GPIO 42 (Underside pad - GPIO 6/D5 not working)<br>**Col 2:** GPIO 43 (D6)<br>**Col 3:** GPIO 44 (D7)<br>**Col 4:** GPIO 7 (D8)<br>**Col 5:** GPIO 8 (D9)<br>**Col 6:** GPIO 9 (D10)<br>**Col 7:** GPIO 39 (Underside pad)<br>**Col 8:** GPIO 40 (Underside pad)<br>**Col 9:** GPIO 41 (Underside pad) | **Verified on hardware 2026-12-01** |
 | Matrix | 4 rows x 10 columns = **14 lines > 11 edge pins** | verified from `main.py` |
 | Electrical (Pi) | rows = outputs driven high, columns = inputs with **pull-down**; 0.5 ms settle per row | read from `main.py` |
-| Flash/debug | once TinyUSB owns the USB peripheral the USB-Serial/JTAG port disappears; enter download mode manually (BOOT + RESET). Logs go to UART0 (D6/D7) | verified (Espressif docs) |
+| Flash/debug | once TinyUSB owns the USB peripheral the USB-Serial/JTAG port disappears; enter download mode manually (BOOT + RESET). **UART0 (GPIO43/44 = D6/D7) is NOT available for logs: those pins are matrix columns 2 and 3.** Logs are read from a separate no-USB debug build (see Phase 2 notes) | verified (Espressif docs; debug build verified on hardware, D10) |
 | IDF / component | `esp_tinyusb` v2.x API (`tinyusb_config_t.descriptor.*`, `TINYUSB_DEFAULT_CONFIG()`); v1.x uses different field names | user's `idf.py --version` still unknown |
 
 ---
@@ -124,7 +125,8 @@ The generator (Phase 3) must fail the build on 1-3 instead of silently producing
 ## 6. Verified / unverified log
 
 Verified: items marked "verified" in Section 2; descriptor sizes 8/5/2; the 3 key-name defects and the 9-entry rows (run against the real `layers.py`); step 1 C files compile against current TinyUSB master headers with stubbed ESP headers.
-Unverified: step 1 has **not** been built with real ESP-IDF or run on the board; `esp_tinyusb` calls are written from the v2 docs; D0-D10 GPIO map; LED polarity.
+Verified (Phase 2, user-reported on hardware, 2026-12-01): the matrix scanner works on the physical keyboard in the no-USB debug build (events seen via `idf.py monitor`). Built with ESP-IDF v5.1 (`custom_keyboard.bin` 0x2f9d0 bytes, 81% free). Debounce logic also checked on a host-side simulation (1 press + 1 release per clean press, with contact bounce).
+Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correct); LED polarity; Phase 2 detail items not recorded as measured: all 40 positions individually, 3-key ghost test, the logged scan-period value, and the HID build (keys typing test letters on the host) with the fixed matrix code.
 
 ---
 
@@ -134,7 +136,7 @@ Unverified: step 1 has **not** been built with real ESP-IDF or run on the board;
 |---|---|---|
 | 0 | Decisions & hardware | **COMPLETED** (Option A selected: Edge pins D0-D10 + underside pads GPIO39-42 for 14 matrix lines) |
 | 1 | USB HID bring-up (BOOT button types `a`) | **VERIFIED & WORKING** (ESP-IDF v5.1, on-device test confirmed XIAO ESP32-S3 types 'a' on BOOT press; fixed TinyUSB suspend callback Kconfig guards and `ESP_ERR_INVALID_STATE` compatibility) |
-| 2 | Matrix scanner | **BUILT & COMPILED** (matrix.c/h with 4x10 scan, 2 ms period, 5 ms debounce, FreeRTOS queue; test consumer in main.c sends test keycodes per key position) |
+| 2 | Matrix scanner | **VERIFIED & WORKING** (user-tested on hardware via the no-USB debug build; matrix.c fixed: debounce rewritten, 1 ms RTOS tick, 50 us row settle; `CKB_NO_USB` debug build added for logging) |
 | 3 | Keymap generator + validation | not started (can run in parallel with 2, no hardware needed) |
 | 4 | Core engine: typing, long press, modifiers, layers | not started |
 | 5 | Media, function combos, system actions | not started |
@@ -179,12 +181,33 @@ Unverified: step 1 has **not** been built with real ESP-IDF or run on the board;
 **Pitfalls:** diode direction; expander I2C speed (400 kHz, read both ports in one transfer); GPIO3 strapping; floating columns without pulls.
 **Kickoff prompt:** "Phase 2: implement matrix.c for my pin table [paste] with debounce and an event queue; polarity is [active-high pull-down | active-low pull-up]."
 
-**Status: ✅ BUILT & COMPILED**
-- `matrix.h` / `matrix.c` created with 4x10 scan (rows: GPIO 1-4/D0-D3, cols: GPIO 5,6,43,44,7,8,9,39,40,41)
-- Scan period: 2 ms, Debounce: 5 ms, FreeRTOS queue depth 20
-- Test consumer in `main.c` logs events and sends test HID keycodes (different modifiers per row)
-- Build successful: `custom_keyboard.bin` 0x3a0f0 bytes (77% free)
-- **Next:** Flash and verify on hardware with physical matrix
+**Status: ✅ VERIFIED & WORKING ON HARDWARE** (user-tested, 2026-12-01, debug build)
+- `matrix.h` / `matrix.c`: 4x10 scan (rows: GPIO 1-4/D0-D3, cols: GPIO 5, 42, 43, 44, 7, 8, 9, 39, 40, 41), 5 ms debounce, FreeRTOS queue depth 20, ~2 ms sleep between scans, 50 us row settle.
+- **Anomaly found & fixed:** GPIO 6 (D5) was non-functional as a column input. Replaced with GPIO 42 (underside pad) for Column 1. Updated `col_pins[]` in `matrix.c` accordingly.
+- Test consumer in `main.c` logs events; in the HID build it also types a test keycode per position (different modifier per row).
+- Build (ESP-IDF v5.1): debug build `custom_keyboard.bin` 0x2f9d0 bytes, 81% free.
+
+**Bugs found in review and fixed (before the hardware test):**
+1. Debounce never emitted any event (it compared the raw reading with the already-reported state, so the "stable and different" branch was unreachable). Rewritten with a separate `s_key_raw[][]` array: raw change restarts the timer; stable for 5 ms and different from the reported state emits the event. Verified on a host simulation (0 events before, exactly 1 press + 1 release after, including bounce).
+2. `pdMS_TO_TICKS(2)` is 0 at the default 100 Hz tick; `vTaskDelayUntil` would assert. Fixed with `CONFIG_FREERTOS_HZ=1000` in `sdkconfig.defaults` and a minimum of 1 tick in code.
+3. 4 rows x 500 us busy-wait overran the 2 ms period, so `vTaskDelayUntil` would never block and starve IDLE (watchdog). Row settle cut to 50 us, `vTaskDelayUntil` replaced by `vTaskDelay`.
+4. Added explicit `#include "esp_rom_sys.h"` for `esp_rom_delay_us`; added a scan-period log every 2500 scans; log a warning if the event queue is full.
+
+**Logging while the board is a HID device (important for later phases):**
+- While TinyUSB runs, the built-in USB-Serial/JTAG console is gone, and UART0 (GPIO43/44) is used by the matrix. So logs are read from a **no-USB debug build** (`CKB_NO_USB=1`): TinyUSB is not started, console = USB-Serial/JTAG (`sdkconfig.debug_nousb`), key events are only logged.
+- Build/flash/monitor from `ckb_esp32s3_step1/ckb` in PowerShell (quote every `-D` argument; unquoted `-DSDKCONFIG=sdkconfig.dbg` is split at the dot):
+
+      idf.py -B build_dbg "-DSDKCONFIG=sdkconfig.dbg" "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.debug_nousb" "-DCKB_NO_USB=1" set-target esp32s3
+      idf.py -B build_dbg "-DSDKCONFIG=sdkconfig.dbg" "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.debug_nousb" "-DCKB_NO_USB=1" build
+      idf.py -B build_dbg "-DSDKCONFIG=sdkconfig.dbg" "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.debug_nousb" "-DCKB_NO_USB=1" -p COM3 flash
+      idf.py -B build_dbg "-DSDKCONFIG=sdkconfig.dbg" "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.debug_nousb" "-DCKB_NO_USB=1" -p COM3 monitor --no-reset
+
+- Windows gotcha: plain `flash monitor` / `monitor` reset the chip into download mode (`rst:0x15 ... boot:0x21 DOWNLOAD(USB/UART0)`, "waiting for download"). Fix: replug (or tap RESET), then use `monitor --no-reset` and tap RESET once. The COM port number can change after a reset.
+- The normal HID build is the default `idf.py build` in `build/` (delete `sdkconfig` once so the 1000 Hz tick takes effect). Reflashing it needs download mode (BOOT + RESET).
+- GPIO42 (underside pad) is the only unused pad; it can be used later for a TX-only log UART if logs are needed together with HID (see Section 10).
+
+**Still to record (not captured in this session):** each of the 40 positions gives exactly one press + one release; no ghost events with 3 keys pressed together; measured scan period value; HID build typing test letters with the fixed matrix code.
+**Next:** Phase 3 (keymap generator, no hardware) or Phase 4 (engine, needs Phase 3 output).
 
 ### Phase 3 - Keymap generator + validation (no hardware)
 **Goal:** turn the Python key data into C tables and catch data bugs at build time.
@@ -251,11 +274,17 @@ Unverified: step 1 has **not** been built with real ESP-IDF or run on the board;
 | D3 | One composite HID interface with report IDs 1/2/3, descriptor reused from `bluetooth.py` | 2026-11-30 | already mirrors the Pi layouts |
 | D4 | `layers.py` etc. remain source of truth; C generated by script | 2026-11-30 | avoids retyping 145 names, enables validation |
 | D5 | Pin strategy: Option A (Edge pins D0-D10 + Underside pads GPIO39-42 for 14 matrix lines) | 2026-11-30 | Provides 15 available GPIOs for 4 rows + 10 columns without requiring external ICs |
+| D8 | Matrix debounce uses a separate raw-reading array + 5 ms stability timer (replaces the broken single-array version) | 2026-12-01 | old logic could never emit an event |
+| D9 | `CONFIG_FREERTOS_HZ=1000` and a >=1 tick scan delay; row settle 50 us (was 500 us) | 2026-12-01 | 100 Hz tick made `pdMS_TO_TICKS(2)` = 0; 4 x 500 us overran the scan period and starved IDLE |
+| D10 | Logs via a separate no-USB debug build (`-DCKB_NO_USB=1` + `sdkconfig.debug_nousb`, USB-Serial/JTAG console); not UART0 | 2026-12-01 | GPIO43/44 are matrix columns; TinyUSB removes the USB-Serial/JTAG port in the HID build |
+| D11 | Phase 2 accepted as working based on the user's hardware test | 2026-12-01 | detailed acceptance numbers (40 keys, ghosting, scan period) not recorded |
+| D12 | GPIO 6 (D5) non-functional as column input; replaced with GPIO 42 (underside pad) for Column 1 | 2026-12-01 | Hardware anomaly discovered during Phase 2 testing; `col_pins[1]` updated from GPIO_NUM_6 to GPIO_NUM_42 in matrix.c |
 
 ## 10. Open questions
-- Pin strategy (Phase 0, blocks Phase 2).
+- ~~Pin strategy (Phase 0, blocks Phase 2).~~ Resolved: Option A (D5, D7).
 - Resolved `esp_tinyusb` version (blocks nothing if v2).
 - Keep or drop: brightness keys, `FUNCTION_CLOSE`, `FK_VALO`, `SPECIAL_*`, `ONE_HANDED_*`, `PRINT_*`.
+- Logging together with HID (Phase 4+): options are a TX-only UART on GPIO42 + USB-UART adapter, or a TinyUSB CDC interface (descriptor change, see Phase 8). Until decided, use the no-USB debug build (D10).
 - Do you need keyboard boot-protocol (BIOS/bootloader use)? The composite single-interface descriptor does not support it; would need a separate keyboard interface.
 
 ## 11. End-of-session checklist

@@ -5,6 +5,7 @@
 
 #include "matrix.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,7 +24,8 @@ static const gpio_num_t row_pins[MATRIX_ROWS] = {
 
 static const gpio_num_t col_pins[MATRIX_COLS] = {
     GPIO_NUM_5,   // Col 0 -> D4
-    GPIO_NUM_6,   // Col 1 -> D5
+    // GPIO_NUM_6,   // Col 1 -> D5 -- this GPIO pin is not working for some reason
+    GPIO_NUM_42,   // Col 1 -> Underside pad -- hence changing it to the working GPIO pin
     GPIO_NUM_43,  // Col 2 -> D6
     GPIO_NUM_44,  // Col 3 -> D7
     GPIO_NUM_7,   // Col 4 -> D8
@@ -34,14 +36,17 @@ static const gpio_num_t col_pins[MATRIX_COLS] = {
     GPIO_NUM_41   // Col 9 -> Underside pad
 };
 
-// Debounce configuration
-#define DEBOUNCE_MS       5       // ms to wait for stable state
-#define SCAN_PERIOD_MS    2       // full matrix scan every 2 ms
+// Timing configuration
+#define DEBOUNCE_MS       5       // ms a reading must stay stable before it is reported
+#define SCAN_PERIOD_MS    2       // sleep between full-matrix scans
+#define ROW_SETTLE_US     50      // settle time after driving a row (was 500 us on the Pi/Python side)
+#define STATS_EVERY_SCANS 2500    // log measured scan period every N scans
 
 // Internal state
 static QueueHandle_t s_event_queue = NULL;
-static bool s_key_state[MATRIX_ROWS][MATRIX_COLS] = {0};
-static uint32_t s_key_timer[MATRIX_ROWS][MATRIX_COLS] = {0};
+static bool     s_key_raw[MATRIX_ROWS][MATRIX_COLS]   = {0};  // last raw reading
+static bool     s_key_state[MATRIX_ROWS][MATRIX_COLS] = {0};  // debounced, reported state
+static uint32_t s_key_timer[MATRIX_ROWS][MATRIX_COLS] = {0};  // time of last raw change
 
 // Forward declaration
 static void matrix_task(void *arg);
@@ -88,7 +93,7 @@ QueueHandle_t matrix_init(void)
         "matrix_scan",
         3072,           // stack size (bytes)
         NULL,
-        5,              // priority (above idle, below USB/HID)
+        5,              // priority (above idle)
         NULL
     );
     if (ret != pdPASS) {
@@ -98,61 +103,70 @@ QueueHandle_t matrix_init(void)
         return NULL;
     }
 
-    ESP_LOGI(TAG, "Matrix scanner started (scan period %d ms, debounce %d ms)", SCAN_PERIOD_MS, DEBOUNCE_MS);
+    ESP_LOGI(TAG, "Matrix scanner started (sleep %d ms, debounce %d ms, settle %d us)",
+             SCAN_PERIOD_MS, DEBOUNCE_MS, ROW_SETTLE_US);
     return s_event_queue;
 }
 
 static void matrix_task(void *arg)
 {
     (void)arg;
-    TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t period = pdMS_TO_TICKS(SCAN_PERIOD_MS);
+
+    // Never let this be 0 ticks (default 100 Hz tick would give 0 for 2 ms).
+    TickType_t delay_ticks = pdMS_TO_TICKS(SCAN_PERIOD_MS);
+    if (delay_ticks < 1) {
+        delay_ticks = 1;
+    }
+
+    uint32_t scans = 0;
+    int64_t stats_start_us = esp_timer_get_time();
 
     while (1) {
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
-        // Scan each row
         for (int r = 0; r < MATRIX_ROWS; r++) {
-            // Drive this row HIGH
             gpio_set_level(row_pins[r], 1);
-            // Small settle time for signal propagation (500 us per Phase 0 spec)
-            esp_rom_delay_us(500);
+            esp_rom_delay_us(ROW_SETTLE_US);
 
-            // Read all columns
             for (int c = 0; c < MATRIX_COLS; c++) {
-                bool raw = gpio_get_level(col_pins[c]);
-                bool prev = s_key_state[r][c];
+                bool raw = gpio_get_level(col_pins[c]) != 0;
 
-                if (raw != prev) {
-                    // State changed - start/restart debounce timer
+                if (raw != s_key_raw[r][c]) {
+                    // Reading changed: remember it and restart the stability timer
+                    s_key_raw[r][c] = raw;
                     s_key_timer[r][c] = now_ms;
-                } else if (raw != s_key_state[r][c]) {
-                    // This shouldn't happen, but safety check
-                } else if (raw == prev) {
-                    // State stable - check if debounce period elapsed
-                    if (now_ms - s_key_timer[r][c] >= DEBOUNCE_MS) {
-                        // Confirmed stable state - if different from reported state, emit event
-                        if (raw != s_key_state[r][c]) {
-                            s_key_state[r][c] = raw;
-                            key_event_t evt = {
-                                .row = (uint8_t)r,
-                                .col = (uint8_t)c,
-                                .pressed = raw,
-                                .timestamp = now_ms
-                            };
-                            // Non-blocking send; drop if queue full (shouldn't happen with depth 20)
-                            xQueueSend(s_event_queue, &evt, 0);
-                        }
+                } else if (raw != s_key_state[r][c] &&
+                           (now_ms - s_key_timer[r][c]) >= DEBOUNCE_MS) {
+                    // Stable for DEBOUNCE_MS and different from reported state: emit event
+                    s_key_state[r][c] = raw;
+                    key_event_t evt = {
+                        .row = (uint8_t)r,
+                        .col = (uint8_t)c,
+                        .pressed = raw,
+                        .timestamp = now_ms
+                    };
+                    // Non-blocking send; drops if the queue is full (handled properly in Phase 8)
+                    if (xQueueSend(s_event_queue, &evt, 0) != pdTRUE) {
+                        ESP_LOGW(TAG, "Event queue full, dropped r=%d c=%d", r, c);
                     }
                 }
             }
 
-            // Drive row LOW before moving to next
             gpio_set_level(row_pins[r], 0);
         }
 
-        // Wait for next scan period
-        vTaskDelayUntil(&last_wake, period);
+        // Measured scan period (acceptance criterion: "scan period measured and logged")
+        if (++scans >= STATS_EVERY_SCANS) {
+            int64_t now_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "Scan period: %.2f ms avg over %lu scans",
+                     (double)(now_us - stats_start_us) / 1000.0 / (double)scans,
+                     (unsigned long)scans);
+            scans = 0;
+            stats_start_us = now_us;
+        }
+
+        // Always block here so the IDLE task can run (feeds the watchdog)
+        vTaskDelay(delay_ticks);
     }
 }
 
