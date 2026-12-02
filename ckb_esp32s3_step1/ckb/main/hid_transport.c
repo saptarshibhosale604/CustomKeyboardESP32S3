@@ -33,6 +33,20 @@ bool hid_send(hid_channel_t ch, const uint8_t *report, uint8_t len, uint32_t tim
     return tud_hid_report(k_report_id[ch], report, len);
 }
 
+hid_send_result_t hid_try_send(hid_channel_t ch, const uint8_t *report, uint8_t len)
+{
+    if (ch > HID_CH_MEDIA || report == NULL || len != k_report_len[ch]) {
+        return HID_SEND_ERROR;
+    }
+    if (!tud_mounted()) {
+        return HID_SEND_NOT_MOUNTED;
+    }
+    if (!tud_hid_ready()) {
+        return HID_SEND_BUSY;
+    }
+    return tud_hid_report(k_report_id[ch], report, len) ? HID_SEND_OK : HID_SEND_BUSY;
+}
+
 bool hid_keyboard_tap(uint8_t modifiers, uint8_t keycode)
 {
     uint8_t down[8] = { modifiers, 0, keycode, 0, 0, 0, 0, 0 };

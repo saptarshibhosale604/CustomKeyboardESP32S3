@@ -70,7 +70,20 @@ Source files read: `main.py`, `Utils/layers.py`, `combos.py`, `piSystemActions.p
 - `FK_VALO` is a macro containing multi-second sleeps; `FUNCTION_PRINT_SSH_CMD` types a string built from the Pi's socket info (drop).
 - `ACTION_REBOOT` / `ACTION_SHUTDOWN` in `piSystemActions.py` (ESP: `esp_restart()` / drop).
 
-> **Phase 4 must re-read `main.py` and write the exact press/long-press/one-shot/hold semantics into this section as a spec before coding** (e.g. does a long press fire at the 0.3 s threshold or on release; how layer-hold returns). That detail is not recorded here.
+#### 3.2.1 Exact press / hold / release semantics (read from `main.py`, Phase 4; implemented in `engine_core.c`)
+- **Loop (`MainLoop`)**: every iteration `now` = set of keys down. In the normal layers (`1 <= layer < gamingLayerNumber`, or `layerChangeLayerNumber`): `Press` for keys in `now - pressed`, then `Hold` for every key in `now`, then `Release` for keys in `pressed - now`, then `pressed = now`, then sleep 10 ms. The handlers get the layer that is `currentLayer` **at call time**. In the gaming layer `UpdateKeyboardGamingLayer` runs instead and `pressed` is NOT updated (it goes stale).
+- **Press**: records `pressTime`, clears the key from `longSent`. `MOUSE_*` short names start the mouse action here.
+- **Hold** (called every iteration while the key is down): returns if the key is in `longSent` or its short name is `MOUSE_*` (those never get a long action). Once `time - pressTime >= 0.3 s` the **long** cell fires **once, while the key is still held** (not on release):
+  - plain key: `send_key(activeModifiers, key)`; if `oneHandedMode` then `activeModifiers = 0`, `oneHandedMode = False`. No auto-repeat.
+  - modifier name (home-row mods): `activeModifiers |= mask`, `hold_key(activeModifiers)` (modifier-only report), `isModifierHold = True`.
+  - `ONE_HANDED_x`: `oneHandedMode = True`, `activeModifiers |= mask`, nothing sent (armed for the next plain key). `ONE_SHOT_MODIFIER_x`: `activeModifiers |= mask`, `send_key(activeModifiers, 0)`, `activeModifiers = 0`.
+  - `LAYER_CHANGE_*`: `SwitchLayer(layer = n)`. `LAYER_TEMP_LAYER_UP_01`: `fallBackLayerNumber = currentLayer`, `tempLayerUp = True`, go to `tempChangeLayerNumber` (5); `_02` sets no fallback; both active together -> `layerChangeLayerNumber` and the flags reset.
+  - `FUNCTION_*`, `PRINT_*`, `SPECIAL_* REPEAT` (combos): send the taps, then `activeModifiers = 0`. `ACTION_REBOOT/SHUTDOWN`: act on the Pi, `activeModifiers` untouched.
+  - Every branch above adds the key to `longSent`, **including an empty long cell** (so holding a key past 0.3 s whose long cell is blank sends nothing at all, neither long nor short). The only exception: `LAYER_UP` / `LAYER_DOWN` in a long cell do not add to `longSent` and therefore repeat on every iteration (no such cell exists today).
+- **Release**: if the key is in `longSent`: (1) if `tempLayerUp` (set by *any* earlier key): go back to `fallBackLayerNumber`, reset it to 1, clear the temp flags; (2) if `isModifierHold` and the long cell **of the layer at call time** is a modifier: `release_keys()` (all-zero report), `activeModifiers = 0`, `isModifierHold = False`; then nothing else. Otherwise the **short** cell fires **on release**: empty -> nothing; `LAYER_UP/DOWN` -> `SwitchLayer(+-1)`; `LAYER_CHANGE_*`; `FUNCTION_*`, `SHORTCUT_*`, `SPECIAL_*` (CAPSLOCK combo: tap then `SwitchLayer(-1)`), `MEDIA_*`, `FK_*`; plain key: `send_key(activeModifiers, key)` then the same `oneHandedMode` reset. A tap is therefore emitted in **release order**.
+- **`SwitchLayer(delta, layer)`**: `layer != 0` -> `currentLayer = clamp(1..maxLayer, layer)`, else `clamp(currentLayer + delta)`; then **`sleep(layerSwitchDelay = 0.1 s)`** (the whole loop, including scanning, stops).
+- **HID reports**: `send_key(mods, key)` = one report `[mods, 0, key, 0...]` immediately followed by an all-zero report; `hold_key(mods, *keys)` = one report; `release_keys()` = all-zero report. No gap between the two reports of a `send_key`.
+- **Gaming layer** (`UpdateKeyboardGamingLayer`, short map only, no tap/hold): per scan, in row-major order, a pressed `LAYER_UP/DOWN` calls `SwitchLayer(+-1)` and returns (the rest of the scan is skipped); other keys are collected (first 6) and sent with `hold_key(0, *keys)`, or `release_keys()` when none. A blank cell pressed raises `KeyError` on the Pi.
 
 ### 3.3 Report formats (identical on ESP32; TinyUSB adds the Report ID)
 | Channel | Report ID | Bytes | Layout |
@@ -120,13 +133,24 @@ ckb/
 
 The generator (Phase 3) must fail the build on 1-3 instead of silently producing a table.
 
+**Phase 3 resolution (2026-12-02):** 1-3 are fixed in the Pi source files (D13-D16) and the generator now fails on them. Newly found while writing the generator (none fatal, reported as warnings): (a) the gaming layer has 4 blank cells and the Pi raises `KeyError` if one is pressed (`keyMap['KEY_']`) - the engine must treat blanks as no-ops; (b) `LAYER_CHANGE_8` / `_9` (layer 7) point past `maxLayer = 7` and are clamped to 7 by `SwitchLayer`; (c) `SPECIAL_CAPSLOCK` is named `CHANGE_TO_LAYER_01` but the Pi code does `SwitchLayer(-1)` (one layer down), and it is only handled on tap; (d) a hold on a `MOUSE_*` key is ignored, so a long cell under a mouse key is dead.
+
 ---
 
 ## 6. Verified / unverified log
 
 Verified: items marked "verified" in Section 2; descriptor sizes 8/5/2; the 3 key-name defects and the 9-entry rows (run against the real `layers.py`); step 1 C files compile against current TinyUSB master headers with stubbed ESP headers.
 Verified (Phase 2, user-reported on hardware, 2026-12-01): the matrix scanner works on the physical keyboard in the no-USB debug build (events seen via `idf.py monitor`). Built with ESP-IDF v5.1 (`custom_keyboard.bin` 0x2f9d0 bytes, 81% free). Debounce logic also checked on a host-side simulation (1 press + 1 release per clean press, with contact bounce).
-Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correct); LED polarity; Phase 2 detail items not recorded as measured: all 40 positions individually, 3-key ghost test, the logged scan-period value, and the HID build (keys typing test letters on the host) with the fixed matrix code.
+Verified (Phase 3, host-side only, 2026-12-02): `tools/gen_keymap.py` run on the ORIGINAL Pi files reports exactly the 3 known defect classes (6 findings: `BRIGHTNESS_UP`, `BRIGHTNESS_DOWN`, `FUNCTION_CLOSE`, 3 short L4 rows) and nothing else as an error; on the fixed files it passes clean (7 layers, 560 cells, 83 usages, 8 function / 4 shortcut / 2 print / 4 special combos, 7 warnings). `tools/test_gen_keymap.py`: 19 tests pass - every one of the 560 cells round-trips from the emitted header back to its original name, combo tables match an independent reimplementation of the Pi algorithm, the three defects re-injected give exactly the expected findings, ~30 negative cases, CLI exit codes, and the header compiles with host `gcc -std=c11 -Wall -Wextra -Werror` (with and without `CKB_KEYMAP_WITH_NAMES`). The CMake hook was tested in a stub project (good data, bad data -> fatal, missing reference -> warning, option off).
+(At that point still NOT verified, resolved by the hardware run below: the CMake hook under the real ESP-IDF, and the xtensa compile.)
+Verified (Phase 3 + Phase 2 HID typing, user-reported on hardware, 2026-12-02): both the debug build and the HID build compile with the real xtensa toolchain and ESP-IDF v5.1.2 with `keymap_generated.h` included; the CMake hook runs and validates at configure time (`keymap: keymap_generated.h generated and validated`); the debug-build log shows the correct layer-1 names for (0,0) `Q`/`1`, (1,0) `A`/`LEFT_GUI`, (2,0) `Z`/`FUNCTION_UNDO`. Scan period 2.00 ms avg over 2500 scans. In the HID build (still the Phase 2 test code, before the engine) pressing Q, A, Z one by one typed `aK^U` (`idf.py -p COM3 build flash`; also confirmed with an online key tester). That is what the Phase 2 test table does:
+* `Q` (row 0, col 0) types usage `0x04`, which is `a`.
+* `A` (row 1, col 0) types `0x0E` with Left Shift, which is `Shift+K`.
+* `Z` (row 2, col 0) types `0x18` with Left Ctrl, which is `Ctrl+U`.
+This verifies the Phase 2 HID typing path for those 3 positions. The Phase 2 test table and BOOT-button test were replaced by the engine in Phase 4.
+Verified (Phase 4, host-side only, 2026-12-02): `engine_core.c` (the pure state machine, no ESP includes) is exercised by `tools/test_engine_host.c` (`python tools/test_engine.py`): ~711k checks, 0 failed, under AddressSanitizer + UBSan: short tap on release (press report + zero report), long press fires once at 300 ms while held and the release sends nothing, a blank long cell swallows the tap, home-row modifier (hold report, tap carries the modifier, zero report on release), `LAYER_UP/DOWN` + clamps, `LAYER_CHANGE_n` incl. the `LAYER_CHANGE_8/9` clamp and the BASE/GAMING/LAYER aliases, the 100 ms scan freeze, temp layer (go and return), `ONE_HANDED` (armed, consumed by the next key), gaming layer (row-major, max 6 keys, report only on change, zero report when leaving), plus two randomized stress runs (30k + 40k steps). 8 deliberate mutations of the engine (long press time, missing `longSent`, no freeze, temp layer never returns, modifier release, 6-key cap, report order, one-handed not consumed) are all caught by the tests. `engine.c`, `main.c`, `hid_transport.c` pass a syntax/warning check with host gcc (`-Werror=all`, IDF-like flags) against stubbed ESP headers, HID and debug variants.
+NOT verified (Phase 4): the real ESP-IDF build of the new files; typing with the engine on the host (HID build); every item of the hardware acceptance checklist in the Phase 4 section.
+Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correct); LED polarity; Phase 2 detail items not recorded as measured: the other 37 positions individually, 3-key ghost test.
 
 ---
 
@@ -137,8 +161,8 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | 0 | Decisions & hardware | **COMPLETED** (Option A selected: Edge pins D0-D10 + underside pads GPIO39-42 for 14 matrix lines) |
 | 1 | USB HID bring-up (BOOT button types `a`) | **VERIFIED & WORKING** (ESP-IDF v5.1, on-device test confirmed XIAO ESP32-S3 types 'a' on BOOT press; fixed TinyUSB suspend callback Kconfig guards and `ESP_ERR_INVALID_STATE` compatibility) |
 | 2 | Matrix scanner | **VERIFIED & WORKING** (user-tested on hardware via the no-USB debug build; matrix.c fixed: debounce rewritten, 1 ms RTOS tick, 50 us row settle; `CKB_NO_USB` debug build added for logging) |
-| 3 | Keymap generator + validation | not started (can run in parallel with 2, no hardware needed) |
-| 4 | Core engine: typing, long press, modifiers, layers | not started |
+| 3 | Keymap generator + validation | **DONE, host-side verified** (no hardware involved; `tools/gen_keymap.py`, `tools/test_gen_keymap.py`, `main/keymap_generated.h`; Pi defects fixed in the Pi source, see D13-D17) |
+| 4 | Core engine: typing, long press, modifiers, layers | **IMPLEMENTED, host-side verified; hardware acceptance pending** (`engine_core.c/.h`, `engine.c/.h`, `hid_transport` non-blocking send, `tools/test_engine*`; mirrors the Pi on purpose, deviations listed in the Phase 4 section) |
 | 5 | Media, function combos, system actions | not started |
 | 6 | Mouse | not started |
 | 7 | Gaming layer, macros, special keys | not started |
@@ -221,6 +245,14 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 **Pitfalls:** `keyMap` is built from `globals()` (replace with an explicit dict); modifier masks vs usage IDs must stay distinct types.
 **Kickoff prompt:** "Phase 3: write tools/gen_keymap.py that converts layers.py/combos.py/keyboard_keys.py to a C header and validates it; here are the files [attach]."
 
+**Status: DONE (host-side verified, 2026-12-02)**
+- `tools/gen_keymap.py`: loads the 4 Pi data modules by path (never imports the Pi package `__init__`s), validates, writes `main/keymap_generated.h`. Exit codes 0 ok / 1 validation error or stale (`--check`) / 2 setup problem. Validation mirrors `main.py`'s prefix dispatch **per context** (tap = release handler, hold = hold handler, gaming layer = `UpdateKeyboardGamingLayer`), so a name that is valid in one context but would `KeyError` or silently misbehave in another is an error (e.g. a `MEDIA_*` in a long map, a modifier in a short map, `LAYER_TEMP_*` as a tap).
+- Cell = `{action_type, arg1, arg2}` (3 bytes), `ckb_short[7][4][10]` and `ckb_long[7][4][10]`, layer index = `CKB_LAYER_INDEX(n)`. Modifier masks (`CKB_MOD_*`) and usage ids (`CKB_KEY_*`) are separate enums. Media = bit index (`CKB_MEDIA_MASK(bit)`). `FUNCTION/SHORTCUT/PRINT` combos are pre-expanded into tap steps `{mods,key}` using the Pi algorithm (modifiers accumulate, each key is tapped, accumulator cleared); the engine ORs the live `activeModifiers` into step 0. `LAYER_GOTO`: arg1 = layer as written (engine clamps to `1..CKB_MAX_LAYER`), arg2 = how it was spelled (number / BASE / GAMING / LAYER). `DROPPED` = Pi-only entries kept so names round-trip (no-ops on ESP). Names are available under `#define CKB_KEYMAP_WITH_NAMES` for logs.
+- Not generated (they live in `main.py`, not in the data modules): `tempChangeLayerNumber = 5`, timing constants, mouse speed table. Phase 4/6 define them in C.
+- Hand-maintained lists in the generator that mirror `main.py` (update them when `main.py` grows a handler): `KNOWN_MOUSE`, `KNOWN_FK`, `KNOWN_ACTIONS`, `DROPPED_PI_ONLY`, `SPECIAL_FEATURES`.
+- Reference sources: copy the 4 files (unchanged) to `ckb/reference/Utils/` or use `--ref` / `CKB_REF`; a sibling `../CustomKeyboard/Utils` checkout is found automatically.
+- `main/CMakeLists.txt` runs the generator at configure time (fails the build on errors, warns and keeps the committed header if it cannot run; `-DCKB_REGEN_KEYMAP=OFF` skips it).
+
 ### Phase 4 - Core engine: typing, long press, modifiers, layers
 **Goal:** the base typing experience matches the Pi.
 **Load:** `main.py` (press/release handlers, layer handling, modifier state), `keymap_generated.h`, `matrix.h`.
@@ -231,6 +263,34 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 **Acceptance:** typing a paragraph is clean; short/long distinction matches the Pi on a list of 10 chosen keys; layers switch and return correctly; no stuck keys after releasing in any order; unplug/replug leaves no stuck state.
 **Pitfalls:** key-up for a key pressed on a different layer must release the original code (store the resolved action at press time); sending release when the endpoint is busy (queue, don't drop).
 **Kickoff prompt:** "Phase 4: implement engine.c with short/long press, modifiers and layers from this main.py [attach]; first summarise the exact semantics for me to confirm."
+
+**Status: IMPLEMENTED, host-side verified (2026-12-02). Hardware acceptance pending.**
+- Decision (user, 2026-12-02): the engine **mirrors the Pi exactly, quirks included**; the places where the plan wanted something better are recorded below as *known deviations* and will be fixed later. Exact semantics: Section 3.2.1.
+- Files: `main/engine_core.h/.c` (pure state machine: `ckb_engine_init/set_key/scan`; ports `MainLoop`, `HandleLayerXPress/Hold/Release`, `SwitchLayer`, `UpdateKeyboardGamingLayer`), `main/engine.h/.c` (ESP glue: matrix queue -> engine, 1 ms tick, report FIFO of 128 drained with the new non-blocking `hid_try_send`; in the debug build the reports are logged instead), `main/hid_transport.h/.c` (+`hid_try_send`), `main/main.c` (USB init + `engine_start()`; the Phase 2 test table and BOOT-button `a` test are gone, the BOOT test called `tud_hid_report` from a second task), `main/CMakeLists.txt` (+`engine.c engine_core.c`), `tools/test_engine_host.c`, `tools/test_engine.py`.
+- Implemented: plain keys (tap on release, long at 300 ms), hold modifiers (home-row mods), `ONE_HANDED_*`, `ONE_SHOT_MODIFIER_*`, `LAYER_UP/DOWN/CHANGE_*`, `LAYER_TEMP_LAYER_UP_01/02`, gaming layer pass-through (max 6 keys). `FUNCTION_*`, `SHORTCUT_*`, `PRINT_*`, `SPECIAL_*`, `MEDIA_*`, `MOUSE_*`, `FK_*`, `ACTION_*`: recognised and logged `[TODO] ... not implemented yet`; a long one still swallows the tap like on the Pi. Phase 5 plugs them into `handle_hold` / `handle_release` (the generator already expands the combos to tap steps).
+- Engine constants: `CKB_LONG_PRESS_MS` 300, `CKB_LAYER_SWITCH_DELAY_MS` 100 (a non-blocking freeze of the scan; set 0 to remove), `CKB_TEMP_CHANGE_LAYER` 5 (all in `engine_core.h`). The HID build only logs warnings (a log line on the 115200-baud UART console blocks ~10 ms); add `-DCKB_ENGINE_VERBOSE` to see the engine decisions there, the debug build (`-DCKB_NO_USB=1`) logs everything including every HID report.
+- Run the host test: `python tools/test_engine.py` (needs a host gcc/clang and `main/keymap_generated.h`).
+
+**Hardware acceptance checklist (to run):**
+1. Debug build (`-DCKB_NO_USB=1`): press `Q`: log shows `[L1 PRESS] (0,0) tap=Q hold=1`, then `[SEND] SHORT Q` and two `[HID] kbd` lines (`keys=04...` then zeros). Hold `Q` > 0.3 s: `[SEND] LONG 1` (`keys=1E`), nothing on release.
+2. HID build: type a paragraph on layer 1 (clean, no dropped or doubled letters). Tap `Q` types `q`, hold `Q` types `1`.
+3. Home-row mod: hold `A` (LEFT_GUI) and tap `R`: the host sees Win+R. Release: no stuck Win.
+4. Layers: tap row 3, col 2 (`LAYER_UP`): layer 2; keep going to 7 (passes layer 6 = gaming) and `LAYER_DOWN` back. Hold row 3, col 2 for 0.3 s: temp layer 5 (nav), release: back.
+5. Press and release several keys in odd orders, including 3+ at once: nothing stays stuck on the host.
+6. Gaming layer (6): keys are typed while held, up to 6 at once.
+7. Unplug and replug: no stuck keys (the board is USB-powered, so it restarts).
+
+**Known deviations (the Pi behaviour was mirrored on purpose; fix later):**
+1. Key release is resolved on the layer active at release time (plan pitfall: resolve at press time). Changing layer while a key is held fires the wrong key.
+2. Any long-pressed key's release ends the temporary layer, not only the temp key's release.
+3. One shared `isModifierHold` flag: releasing the first held modifier clears all; the all-zero release report of every `send_key` also drops a held modifier (hold-Alt + tap-Tab does not work). Per-key modifier tracking is the fix.
+4. After every layer switch the scan freezes for 100 ms (`layerSwitchDelay`): a tap inside that window is lost. Kept non-blocking but still lossy.
+5. Gaming layer: `LAYER_UP/DOWN` act on press and the key is still down in the new layer, so its release fires that position's short action there (e.g. a backspace on layer 7). `pressed` goes stale while gaming. Phase 7 owns the real gaming layer.
+6. The two reports of a tap are sent back to back (no gap), as on the Pi. If a host drops taps, raise it (the Phase 2 test used a 20 ms hold).
+7. A key held past 0.3 s whose long cell is blank sends nothing (neither long nor short), e.g. F-keys and the numpad.
+8. Taps fire on release, so overlapping keystrokes come out in release order, not press order.
+9. `LAYER_UP/DOWN` in a long cell would repeat every scan (no such cell exists).
+10. Not in `main.py`, added for safety/efficiency: gaming reports are sent only when they change; leaving the gaming layer sends a zero report; blank gaming cells are ignored (the Pi raises `KeyError`).
 
 ### Phase 5 - Media, function combos, system actions
 **Goal:** everything that isn't a plain key or the mouse.
@@ -279,11 +339,25 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | D10 | Logs via a separate no-USB debug build (`-DCKB_NO_USB=1` + `sdkconfig.debug_nousb`, USB-Serial/JTAG console); not UART0 | 2026-12-01 | GPIO43/44 are matrix columns; TinyUSB removes the USB-Serial/JTAG port in the HID build |
 | D11 | Phase 2 accepted as working based on the user's hardware test | 2026-12-01 | detailed acceptance numbers (40 keys, ghosting, scan period) not recorded |
 | D12 | GPIO 6 (D5) non-functional as column input; replaced with GPIO 42 (underside pad) for Column 1 | 2026-12-01 | Hardware anomaly discovered during Phase 2 testing; `col_pins[1]` updated from GPIO_NUM_6 to GPIO_NUM_42 in matrix.c |
+| D13 | The 3 known data defects are fixed in the Pi project's own files (`Utils/layers.py`, `Utils/combos.py`), then re-copied to `reference/`; the generator has no patch/override layer | 2026-12-02 | keeps D4 (Pi files = single source of truth) and `reference/` never hand-edited; the same bugs also crashed the Pi script |
+| D14 | `BRIGHTNESS_UP` / `BRIGHTNESS_DOWN` (layer 3, row 2, cols 5 and 8) blanked | 2026-12-02 | no `KEY_` constant and no usage in the media descriptor (8 bits, all used); supporting them needs a descriptor change + new `idProduct`, which Phase 5 can do. To restore: add 2 bits to the media report in `bluetooth.py`/`hid_report_desc.h`, add `KEY_MEDIA_BRIGHTNESS_*` to `media_keys.py`, put the names back (raise `MEDIA_REPORT_BITS` in the generator) |
+| D15 | `FUNCTION_CLOSE` = `('LEFT_CTRL', 'W')` (close tab) | 2026-12-02 | matches the Ctrl+Tab tab switching on the same layer and is non-destructive; one-line change in `combos.py` to `('LEFT_ALT', 'F4')` for close-window |
+| D16 | `L4_SHORT` rows 0-2: a trailing `''` appended (column 9 empty) | 2026-12-02 | minimal fix: columns 0-8 keep the meaning they had on the Pi (numpad stays on cols 5-8) |
+| D17 | Cell encoding: `{type,arg1,arg2}` symbolic enums; combos pre-expanded to tap steps; non-canonical spellings (`MOUSE_SPEED_1`, `LAYER_CHANGE_01`) rejected; Pi-only entries (`ACTION_SHUTDOWN`, `FUNCTION_PRINT_SSH_CMD`) kept as `DROPPED` no-ops; the generator runs at configure time via CMake | 2026-12-02 | lossless name round trip, no string handling on the device, build fails on bad data |
+| D18 | The Phase 4 engine mirrors the Pi (main.py) exactly, quirks included; the 6 places where the plan wanted better behaviour are listed as "Known deviations" in Phase 4 and will be fixed later | 2026-12-02 | user decision after reviewing the semantics (Section 3.2.1) |
+| D19 | Engine split into `engine_core` (pure C, no ESP includes, host-testable) and `engine` (ESP glue: task, report FIFO, USB) | 2026-12-02 | lets the whole state machine be simulated and mutation-tested on the host without hardware |
+| D20 | `SwitchLayer`'s `sleep(0.1)` is a non-blocking freeze of the scan (`CKB_LAYER_SWITCH_DELAY_MS`); events are kept, `now` is updated, so a press+release inside the window is invisible exactly like on the Pi | 2026-12-02 | mirrors the Pi without blocking the task (rule: no blocking waits in the key path) |
+| D21 | HID reports go through a 128-entry FIFO drained with non-blocking `hid_try_send`; busy -> retry next ms, host not mounted -> drop | 2026-12-02 | a release is never dropped because the endpoint was busy (Phase 4 pitfall) |
+| D22 | HID build logs only warnings unless `-DCKB_ENGINE_VERBOSE`; the debug build logs everything | 2026-12-02 | a log line on the 115200-baud UART console blocks ~10 ms and would delay keystrokes |
+| D23 | Phase 4 scope: keys, hold/one-handed/one-shot modifiers, layers, gaming pass-through; combos/media/mouse/FK/ACTION are logged `[TODO]` until Phases 5-7; BOOT-button test removed | 2026-12-02 | per the plan; the BOOT test called `tud_hid_report` from a second task |
 
 ## 10. Open questions
 - ~~Pin strategy (Phase 0, blocks Phase 2).~~ Resolved: Option A (D5, D7).
 - Resolved `esp_tinyusb` version (blocks nothing if v2).
-- Keep or drop: brightness keys, `FUNCTION_CLOSE`, `FK_VALO`, `SPECIAL_*`, `ONE_HANDED_*`, `PRINT_*`.
+- Keep or drop: `FK_VALO`, `SPECIAL_*` (esp. `SPECIAL_QUIT_KEYBOARD`, which has no ESP meaning), `ONE_HANDED_*`, `PRINT_*`. (Brightness keys and `FUNCTION_CLOSE` decided in Phase 3: D14, D15.)
+- Brightness keys: re-add in Phase 5 only if the media descriptor is extended (D14).
+- Phase 4 "Known deviations" (10 items): decide when and in what order to fix them; items 1-3 change behaviour you may already be used to from the Pi (e.g. modifier hold/release), so confirm before changing.
+- `SPECIAL_CAPSLOCK` does `SwitchLayer(-1)` after the tap on the Pi although it is named `CHANGE_TO_LAYER_01`: reproduce as is in Phase 4/7 or fix? It is not used in any layer today.
 - Logging together with HID (Phase 4+): options are a TX-only UART on GPIO42 + USB-UART adapter, or a TinyUSB CDC interface (descriptor change, see Phase 8). Until decided, use the no-USB debug build (D10).
 - Do you need keyboard boot-protocol (BIOS/bootloader use)? The composite single-interface descriptor does not support it; would need a separate keyboard interface.
 

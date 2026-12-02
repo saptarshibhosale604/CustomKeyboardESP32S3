@@ -1,0 +1,121 @@
+// Phase 4: ESP-IDF glue around engine_core (see engine.h).
+
+#include "engine.h"
+#include "engine_core.h"
+#include "matrix.h"
+#include "hid_transport.h"
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+
+static const char *TAG = "engine";
+
+static ckb_engine_t s_engine;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void engine_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "%s", line);
+}
+
+#ifndef CKB_NO_USB
+// ---- HID build: reports go through a FIFO so that a release is never dropped when the endpoint is busy
+#define REPORT_FIFO_DEPTH 128
+
+static uint8_t  s_fifo[REPORT_FIFO_DEPTH][8];
+static uint16_t s_head, s_count;
+static bool     s_warned_unmounted;
+
+static void out_kbd(void *ctx, const uint8_t report[8])
+{
+    (void)ctx;
+    if (s_count >= REPORT_FIFO_DEPTH) {
+        ESP_LOGE(TAG, "report FIFO full, report dropped");
+        return;
+    }
+    uint16_t tail = (uint16_t)((s_head + s_count) % REPORT_FIFO_DEPTH);
+    for (int i = 0; i < 8; i++) {
+        s_fifo[tail][i] = report[i];
+    }
+    s_count++;
+}
+
+static void drain_reports(void)
+{
+    while (s_count > 0) {
+        hid_send_result_t res = hid_try_send(HID_CH_KEYBOARD, s_fifo[s_head], 8);
+        if (res == HID_SEND_BUSY) {
+            return;                                     // try again on the next tick
+        }
+        if (res == HID_SEND_NOT_MOUNTED && !s_warned_unmounted) {
+            ESP_LOGW(TAG, "USB host not mounted: reports are dropped");
+            s_warned_unmounted = true;
+        } else if (res == HID_SEND_OK) {
+            s_warned_unmounted = false;
+        } else if (res == HID_SEND_ERROR) {
+            ESP_LOGE(TAG, "bad report dropped");
+        }
+        s_head = (uint16_t)((s_head + 1) % REPORT_FIFO_DEPTH);
+        s_count--;
+    }
+}
+#else
+// ---- Debug build (no USB): show what would be sent
+static void out_kbd(void *ctx, const uint8_t report[8])
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "[HID] kbd mods=0x%02X keys=%02X %02X %02X %02X %02X %02X", report[0],
+             report[2], report[3], report[4], report[5], report[6], report[7]);
+}
+
+static void drain_reports(void) {}
+#endif
+
+static void engine_task(void *arg)
+{
+    QueueHandle_t queue = (QueueHandle_t)arg;
+    key_event_t evt;
+
+    ESP_LOGI(TAG, "engine running: long press %d ms, layer switch freeze %d ms",
+             CKB_LONG_PRESS_MS, CKB_LAYER_SWITCH_DELAY_MS);
+
+    while (1) {
+        // Wake at least every tick (1 ms, CONFIG_FREERTOS_HZ=1000) so long presses fire on time.
+        if (xQueueReceive(queue, &evt, 1) == pdTRUE) {
+            do {
+                ckb_engine_set_key(&s_engine, evt.row, evt.col, evt.pressed);
+                ckb_engine_scan(&s_engine, now_ms());
+                drain_reports();
+            } while (xQueueReceive(queue, &evt, 0) == pdTRUE);
+        } else {
+            ckb_engine_scan(&s_engine, now_ms());
+        }
+        drain_reports();
+    }
+}
+
+void engine_start(void)
+{
+#if !defined(CKB_NO_USB) && !defined(CKB_ENGINE_VERBOSE)
+    // A log line on the 115200-baud UART console blocks the calling task for ~10 ms, which would delay
+    // every keystroke. The HID build only logs warnings/errors; the debug build (no USB) logs everything.
+    // Add -DCKB_ENGINE_VERBOSE to the HID build to get the engine decisions anyway.
+    esp_log_level_set(TAG, ESP_LOG_WARN);
+#endif
+    QueueHandle_t queue = matrix_init();
+    if (!queue) {
+        ESP_LOGE(TAG, "matrix init failed, engine not started");
+        return;
+    }
+    const ckb_out_t out = { .kbd = out_kbd, .log = engine_log, .ctx = NULL };
+    ckb_engine_init(&s_engine, &out);
+    xTaskCreate(engine_task, "engine", 4096, queue, 5, NULL);
+}

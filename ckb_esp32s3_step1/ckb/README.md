@@ -26,3 +26,22 @@ Open any text editor and press BOOT (after boot, GPIO0 is just a normal button).
 * `main/usb_descriptors.c`     device/config/string descriptors + HID callbacks.
 * `main/hid_transport.c`       `hid_send(channel, report, len)` - replaces Utils/HIDTransport.
 * `main/main.c`                installs the USB stack, BOOT button -> types `a`.
+* `tools/gen_keymap.py`        Phase 3: validates the Pi key data and writes `main/keymap_generated.h`.
+* `tools/test_gen_keymap.py`   host-side tests for the generator (no hardware).
+* `main/engine_core.c/.h`      Phase 4: key engine state machine (port of the Pi's main.py loop; no ESP includes).
+* `main/engine.c/.h`           Phase 4: ESP glue (matrix queue -> engine -> HID report FIFO -> TinyUSB).
+* `tools/test_engine.py`       builds and runs the host-side engine tests (`tools/test_engine_host.c`).
+* `main/keymap_generated.h`    GENERATED (key/modifier/media enums, 7 layers x short/long `{type,arg1,arg2}` cells, combo tables). Never edit by hand.
+
+## Keymap generator (Phase 3)
+The Pi files `layers.py`, `combos.py`, `HIDKeyboard/keyboard_keys.py`, `HIDMedia/media_keys.py` are the source of truth.
+Copy them (unchanged) to `reference/Utils/` (same sub-folders), or point at the Pi checkout with `--ref` / `CKB_REF`
+(a sibling `../CustomKeyboard/Utils` is found automatically).
+
+    python tools/gen_keymap.py            # validate + write main/keymap_generated.h
+    python tools/gen_keymap.py --check    # fail if the header is stale (CI)
+    python tools/test_gen_keymap.py -v    # round-trip every cell, defect injection, compile check
+
+`idf.py build` runs the generator at configure time: a data error fails the build; if the sources cannot be found the
+committed header is used with a warning. Disable with `-DCKB_REGEN_KEYMAP=OFF`.
+To change a key, edit the Pi file and re-run the generator. Include `keymap_generated.h` from one `.c` file only (engine.c).
