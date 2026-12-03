@@ -10,8 +10,7 @@
 // Implemented in Phase 4: KEY, MODIFIER (hold), ONE_SHOT_MOD, ONE_HANDED_MOD, LAYER_*, gaming layer.
 // Implemented in Phase 5: FUNCTION, SHORTCUT, MEDIA, ACTION_REBOOT (the Pi-only DROPPED entries are no-ops).
 // Implemented in Phase 6: MOUSE_* and MOUSE_SPEED_* (mouse_core.c).
-// PRINT / SPECIAL / FK cells are recognised (a long one still swallows the tap, like on the Pi)
-// but only log "not implemented yet" (Phase 7).
+// Implemented in Phase 7: PRINT_*, SPECIAL_*, FK_VALO; gaming layer remains direct 6KRO.
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -63,6 +62,12 @@ typedef struct ckb_engine {
     bool     game_active;       // the gaming branch ran last
     bool     game_report_valid; // last_game_report is what the host currently sees
     uint8_t  last_game_report[8];
+
+    // Phase 7: non-blocking FK_VALO macro. macro_key overlays normal keyboard reports
+    // while held so ordinary typing does not cancel the macro key.
+    uint8_t  macro_phase;
+    uint32_t macro_deadline;
+    uint8_t  macro_key;
 } ckb_engine_t;
 
 void    ckb_engine_init(ckb_engine_t *e, const ckb_out_t *out);

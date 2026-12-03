@@ -44,11 +44,23 @@ static void logf_(ckb_engine_t *e, const char *fmt, ...)
     e->out.log(e->out.ctx, buf);
 }
 
+enum {
+    MACRO_IDLE = 0, MACRO_KEY1_DOWN, MACRO_WAIT1, MACRO_CLICK_DOWN, MACRO_WAIT2, MACRO_KEY2_DOWN
+};
+
 static void kbd_report(ckb_engine_t *e, const uint8_t rep[8])
 {
-    if (e->out.kbd) {
-        e->out.kbd(e->out.ctx, rep);
+    if (!e->out.kbd) return;
+    uint8_t merged[8];
+    memcpy(merged, rep, sizeof merged);
+    if (e->macro_key) {
+        bool present = false;
+        for (int i = 2; i < 8; i++) if (merged[i] == e->macro_key) present = true;
+        if (!present) {
+            for (int i = 2; i < 8; i++) if (!merged[i]) { merged[i] = e->macro_key; break; }
+        }
     }
+    e->out.kbd(e->out.ctx, merged);
 }
 
 // Keyboard.send_key(modifiers, key): press report, then an all-zero release report.
@@ -128,6 +140,61 @@ static void switch_layer(ckb_engine_t *e, int delta, int layer_number)
 #endif
 }
 
+static void macro_start_valo(ckb_engine_t *e)
+{
+    if (e->macro_phase != MACRO_IDLE) {
+        logf_(e, "[MACRO] FK_VALO ignored: another macro is active");
+        return;
+    }
+    logf_(e, "[MACRO] FK_VALO start");
+    e->macro_key = CKB_KEY_A;              // Pi pressedKeys=[4] for 2 seconds
+    e->macro_phase = MACRO_KEY1_DOWN;
+    e->macro_deadline = e->t + 2000;
+    uint8_t zero[8] = {0};
+    kbd_report(e, zero);
+}
+
+static void macro_tick(ckb_engine_t *e, uint32_t now_ms)
+{
+    if (e->macro_phase == MACRO_IDLE || (int32_t)(now_ms - e->macro_deadline) < 0) return;
+    uint8_t zero[8] = {0};
+    switch (e->macro_phase) {
+    case MACRO_KEY1_DOWN:
+        e->macro_key = 0;
+        kbd_report(e, zero);
+        e->macro_phase = MACRO_WAIT1;
+        e->macro_deadline = now_ms + 1000;
+        break;
+    case MACRO_WAIT1:
+        ckb_mouse_main(&e->mouse, CKB_MCMD_CLICK_LEFT, true, now_ms);
+        e->macro_phase = MACRO_CLICK_DOWN;
+        e->macro_deadline = now_ms + 300;
+        break;
+    case MACRO_CLICK_DOWN:
+        ckb_mouse_main(&e->mouse, CKB_MCMD_CLICK_LEFT, false, now_ms);
+        e->macro_phase = MACRO_WAIT2;
+        e->macro_deadline = now_ms + 1000;
+        break;
+    case MACRO_WAIT2:
+        e->macro_key = CKB_KEY_D;          // Pi pressedKeys=[7] for 2 seconds
+        kbd_report(e, zero);
+        e->macro_phase = MACRO_KEY2_DOWN;
+        e->macro_deadline = now_ms + 2000;
+        break;
+    case MACRO_KEY2_DOWN:
+        e->macro_key = 0;
+        kbd_report(e, zero);
+        e->macro_phase = MACRO_IDLE;
+        logf_(e, "[MACRO] FK_VALO complete");
+        break;
+    default:
+        e->macro_key = 0;
+        e->macro_phase = MACRO_IDLE;
+        kbd_report(e, zero);
+        break;
+    }
+}
+
 static void not_implemented(ckb_engine_t *e, const char *when, uint8_t layer, int r, int c)
 {
     logf_(e, "[TODO] %s %s: not implemented yet", when,
@@ -199,8 +266,26 @@ static void handle_hold(ckb_engine_t *e, int r, int c)
         return;
 
     case CKB_ACT_PRINT:
+        logf_(e, "[SEND] LONG PRINT COMBO %s", name_long(layer, r, c));
+        if (l->arg1 < CKB_NUM_PRINT_COMBOS) run_combo(e, &ckb_print_combos[l->arg1]);
+        e->long_sent[r][c] = true;
+        return;
+
     case CKB_ACT_SPECIAL:
-        not_implemented(e, "LONG", layer, r, c);
+        if (l->arg1 < CKB_NUM_SPECIALS) {
+            const ckb_special_t *sp = &ckb_specials[l->arg1];
+            if (sp->feature == CKB_SPECF_REPEAT) {
+                logf_(e, "[SEND] LONG SPECIAL REPEAT %s x%u", name_long(layer, r, c), sp->count);
+                for (uint8_t i = 0; i < sp->count; i++) {
+                    send_key(e, e->active_mods, sp->key);
+                    e->active_mods = 0;
+                }
+            } else if (sp->feature == CKB_SPECF_QUIT_KEYBOARD) {
+                logf_(e, "[DROP] SPECIAL_QUIT_KEYBOARD: process exit is not applicable on ESP32");
+            } else {
+                not_implemented(e, "LONG", layer, r, c);
+            }
+        }
         e->long_sent[r][c] = true;
         return;
 
@@ -315,10 +400,23 @@ static void handle_release(ckb_engine_t *e, int r, int c)
         return;
 
     case CKB_ACT_SPECIAL:
-        if (s->arg1 == CKB_SPECIAL_TEST) {
-            logf_(e, "SPECIAL_TEST");
-        } else {
-            not_implemented(e, "SHORT", layer, r, c);
+        if (s->arg1 < CKB_NUM_SPECIALS) {
+            const ckb_special_t *sp = &ckb_specials[s->arg1];
+            if (sp->feature == CKB_SPECF_TEST) {
+                logf_(e, "SPECIAL_TEST");
+            } else if (sp->feature == CKB_SPECF_QUIT_KEYBOARD) {
+                logf_(e, "[DROP] SPECIAL_QUIT_KEYBOARD: process exit is not applicable on ESP32");
+            } else if (sp->feature == CKB_SPECF_CHANGE_TO_LAYER_01) {
+                send_key(e, e->active_mods, sp->key);
+                e->active_mods = 0;
+                switch_layer(e, -1, 0);
+            } else if (sp->feature == CKB_SPECF_REPEAT) {
+                logf_(e, "[SEND] SHORT SPECIAL REPEAT %s x%u", name_short(layer, r, c), sp->count);
+                for (uint8_t i = 0; i < sp->count; i++) {
+                    send_key(e, e->active_mods, sp->key);
+                    e->active_mods = 0;
+                }
+            }
         }
         return;
 
@@ -352,7 +450,8 @@ static void handle_release(ckb_engine_t *e, int r, int c)
         return;
 
     case CKB_ACT_FK:
-        not_implemented(e, "SHORT", layer, r, c);
+        if (s->arg1 == CKB_FK_VALO) macro_start_valo(e);
+        else not_implemented(e, "SHORT", layer, r, c);
         return;
 
     case CKB_ACT_LAYER_UP:
@@ -508,6 +607,7 @@ void ckb_engine_scan(ckb_engine_t *e, uint32_t now_ms)
 {
     e->t = now_ms;
     ckb_mouse_tick(&e->mouse, now_ms);
+    macro_tick(e, now_ms);                 // continues through layer-switch scan freezes
 
     if (!scan_keys(e, now_ms)) {
         return;
@@ -515,7 +615,7 @@ void ckb_engine_scan(ckb_engine_t *e, uint32_t now_ms)
 
     // Not in mouseManager.py: with every key up nothing may keep the cursor moving or a button pressed
     // (a mouse key released after a layer change would otherwise look up the wrong cell and never stop it).
-    if (ckb_mouse_active(&e->mouse)) {
+    if (ckb_mouse_active(&e->mouse) && e->macro_phase != MACRO_CLICK_DOWN) {
         bool any_down = false;
         for (int r = 0; r < CKB_ENGINE_ROWS; r++)
             for (int c = 0; c < CKB_ENGINE_COLS; c++)

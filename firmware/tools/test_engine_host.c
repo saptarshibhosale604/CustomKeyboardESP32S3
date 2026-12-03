@@ -362,6 +362,8 @@ static void test_gaming_layer(void)
     press(r2, c2);                                          // press in reverse order; report is row-major
     press(r1, c1);
     CHECK(g_nrep == base + 2 && rep_is(base, 0, k2, 0) && rep_is(base + 1, 0, k1, k2), "press reports wrong (n=%zu)", g_nrep);
+    CHECK(g_rep[base].t == g_now && g_rep[base + 1].t == g_now,
+          "gaming reports must be emitted in the same scan as the key press");
     run_until(g_now + 50);
     CHECK(g_nrep == base + 2, "no report while nothing changes (n=%zu)", g_nrep);
     release(r1, c1);
@@ -833,6 +835,104 @@ static int is_plain_typing_pos(int L, int i, int j)
     return sok && lok;
 }
 
+
+static int find_any(int is_long, int type, int arg1, int *layer, int *r, int *c)
+{
+    for (int L = 1; L <= CKB_MAX_LAYER; L++)
+        if (find(L, is_long, type, arg1, r, c)) { *layer = L; return 1; }
+    return 0;
+}
+
+static int report_has_key(size_t i, uint8_t key)
+{
+    if (i >= g_nrep) return 0;
+    for (int k = 2; k < 8; k++) if (g_rep[i].r[k] == key) return 1;
+    return 0;
+}
+
+static void test_phase7_print_special(void)
+{
+    BEGIN("PRINT combos: long press executes generated print sequence");
+    int L, r, c;
+    CHECK(find_any(1, CKB_ACT_PRINT, CKB_PRINT_LEFT_ARROW, &L, &r, &c), "PRINT_LEFT_ARROW long cell not found");
+    if (find_any(1, CKB_ACT_PRINT, CKB_PRINT_LEFT_ARROW, &L, &r, &c)) {
+        reset(); E.layer = (uint8_t)L;
+        tap_for(r, c, CKB_LONG_PRESS_MS + 2);
+        CHECK(g_nrep == 4, "PRINT_LEFT_ARROW should send two taps (4 reports), got %zu", g_nrep);
+        CHECK(g_nrep >= 4 && g_rep[0].r[0] == CKB_MOD_LEFT_SHIFT && g_rep[0].r[2] == CKB_KEY_COMMA,
+              "left-arrow first stroke should be Shift+Comma");
+        CHECK(g_nrep >= 4 && g_rep[2].r[2] == CKB_KEY_EQUAL, "left-arrow second stroke should be Equal");
+    }
+    CHECK(find_any(1, CKB_ACT_PRINT, CKB_PRINT_RIGHT_ARROW, &L, &r, &c), "PRINT_RIGHT_ARROW long cell not found");
+    if (find_any(1, CKB_ACT_PRINT, CKB_PRINT_RIGHT_ARROW, &L, &r, &c)) {
+        reset(); E.layer = (uint8_t)L;
+        tap_for(r, c, CKB_LONG_PRESS_MS + 2);
+        CHECK(g_nrep == 4, "PRINT_RIGHT_ARROW should send two taps (4 reports), got %zu", g_nrep);
+        CHECK(g_nrep >= 4 && g_rep[0].r[2] == CKB_KEY_EQUAL, "right-arrow first stroke should be Equal");
+        CHECK(g_nrep >= 4 && g_rep[2].r[0] == CKB_MOD_LEFT_SHIFT && g_rep[2].r[2] == CKB_KEY_PERIOD,
+              "right-arrow second stroke should be Shift+Period");
+    }
+
+    BEGIN("SPECIAL_GRAVE repeats its configured key 3 times on long press");
+    CHECK(find_any(1, CKB_ACT_SPECIAL, CKB_SPECIAL_GRAVE, &L, &r, &c), "SPECIAL_GRAVE long cell not found");
+    if (find_any(1, CKB_ACT_SPECIAL, CKB_SPECIAL_GRAVE, &L, &r, &c)) {
+        reset(); E.layer = (uint8_t)L;
+        tap_for(r, c, CKB_LONG_PRESS_MS + 2);
+        CHECK(g_nrep == 6, "SPECIAL_GRAVE should send 3 taps (6 reports), got %zu", g_nrep);
+        for (size_t i = 0; i < g_nrep; i += 2)
+            CHECK(g_rep[i].r[2] == CKB_KEY_GRAVE && rep_is(i + 1, 0, 0, 0), "repeat %zu is not Grave + release", i / 2);
+    }
+
+    BEGIN("SPECIAL_TEST is a no-op; SPECIAL_QUIT_KEYBOARD is safely dropped");
+    CHECK(find_any(0, CKB_ACT_SPECIAL, CKB_SPECIAL_TEST, &L, &r, &c), "SPECIAL_TEST short cell not found");
+    if (find_any(0, CKB_ACT_SPECIAL, CKB_SPECIAL_TEST, &L, &r, &c)) {
+        reset(); E.layer = (uint8_t)L; tap_for(r, c, 20);
+        CHECK(g_nrep == 0, "SPECIAL_TEST must not emit HID reports");
+    }
+    CHECK(find_any(0, CKB_ACT_SPECIAL, CKB_SPECIAL_QUIT_KEYBOARD, &L, &r, &c), "SPECIAL_QUIT_KEYBOARD short cell not found");
+    if (find_any(0, CKB_ACT_SPECIAL, CKB_SPECIAL_QUIT_KEYBOARD, &L, &r, &c)) {
+        reset(); E.layer = (uint8_t)L; tap_for(r, c, 20);
+        CHECK(g_nrep == 0 && ckb_engine_layer(&E) == L, "quit special must be safely ignored on ESP32");
+    }
+}
+
+static void test_fk_valo_macro(void)
+{
+    BEGIN("FK_VALO macro: timed phases, typing remains usable, final keyboard/mouse state released");
+    int L, r, c;
+    CHECK(find_any(0, CKB_ACT_FK, CKB_FK_VALO, &L, &r, &c), "FK_VALO short cell not found");
+    if (!find_any(0, CKB_ACT_FK, CKB_FK_VALO, &L, &r, &c)) return;
+    reset(); E.layer = (uint8_t)L;
+    tap_for(r, c, 20);
+    uint32_t start = g_now;
+    CHECK(E.macro_phase != 0 && E.macro_key == CKB_KEY_A, "macro did not start holding first key");
+    CHECK(g_nrep >= 1 && report_has_key(g_nrep - 1, CKB_KEY_A), "first macro key not reported");
+
+    // A normal key tap while the macro key is held must carry both usages.
+    E.layer = 1;
+    tap_for(0, 0, 20);                              // Q
+    CHECK(g_nrep >= 3 && report_has_key(g_nrep - 2, CKB_KEY_A) && report_has_key(g_nrep - 2, CKB_KEY_Q),
+          "ordinary typing did not coexist with the held macro key");
+    CHECK(report_has_key(g_nrep - 1, CKB_KEY_A), "macro key was released by ordinary typing");
+
+    run_until(start + 1999);
+    CHECK(E.macro_key == CKB_KEY_A, "first key ended before 2 seconds");
+    run_until(start + 2000);
+    CHECK(E.macro_key == 0 && E.macro_phase != 0, "first key did not release at 2 seconds");
+    run_until(start + 3000);
+    CHECK(g_nms >= 1 && g_ms[g_nms - 1].buttons == 1, "left click did not start after 1 second wait");
+    run_until(start + 3300);
+    CHECK(g_ms[g_nms - 1].buttons == 0, "left click did not release after 300 ms");
+    run_until(start + 4300);
+    CHECK(E.macro_key == CKB_KEY_D, "second macro key did not start after click + 1 second");
+    run_until(start + 6299);
+    CHECK(E.macro_key == CKB_KEY_D, "second macro key ended before 2 seconds");
+    run_until(start + 6300);
+    CHECK(E.macro_phase == 0 && E.macro_key == 0, "macro did not complete cleanly");
+    CHECK(g_ms[g_nms - 1].buttons == 0, "macro left mouse button pressed");
+    CHECK(rep_is(g_nrep - 1, 0, 0, 0), "macro left a keyboard key held");
+}
+
 static void test_stress_typing(void)
 {
     BEGIN("stress (typing keys on layer 1, 30000 random press/release steps): all released => zero report, layer stays 1");
@@ -914,6 +1014,8 @@ int main(int argc, char **argv)
     test_mouse_independent_of_layer_switch_freeze();
     test_mouse_stuck_safety();
     test_mouse_stress();
+    test_phase7_print_special();
+    test_fk_valo_macro();
     test_stress_typing();
     test_stress_all_keys();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);

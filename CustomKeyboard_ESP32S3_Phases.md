@@ -87,6 +87,13 @@ Source files read: `main.py`, `Utils/layers.py`, `combos.py`, `piSystemActions.p
 - **HID reports**: `send_key(mods, key)` = one report `[mods, 0, key, 0...]` immediately followed by an all-zero report; `hold_key(mods, *keys)` = one report; `release_keys()` = all-zero report. No gap between the two reports of a `send_key`.
 - **Gaming layer** (`UpdateKeyboardGamingLayer`, short map only, no tap/hold): per scan, in row-major order, a pressed `LAYER_UP/DOWN` calls `SwitchLayer(+-1)` and returns (the rest of the scan is skipped); other keys are collected (first 6) and sent with `hold_key(0, *keys)`, or `release_keys()` when none. A blank cell pressed raises `KeyError` on the Pi.
 
+### 3.2.2 Phase 7 behaviours (implemented in `engine_core.c`)
+- **Gaming layer L6:** uses `L6_SHORT_GAME_01` directly; no tap/hold timing. Every scan gathers currently held key usages in row-major order, capped at 6 (the descriptor remains 6KRO). `LAYER_UP/DOWN` are handled immediately and skip the rest of that scan. HID reports are emitted only when the held-key report changes; leaving gaming sends a zero report.
+- **`FK_VALO` (short cell, fires on release):** asynchronous sequence matching `Fk_valo()` without blocking the engine: hold usage `0x04` (`A`) for 2000 ms; wait 1000 ms; left mouse click for 300 ms; wait 1000 ms; hold usage `0x07` (`D`) for 2000 ms; release. A second macro request while it is active is ignored. The macro-held key is merged into normal keyboard reports so typing on other keys can continue while it is held. The macro timer continues through layer-switch scan freezes.
+- **`PRINT_LEFT_ARROW` / `PRINT_RIGHT_ARROW` (long cells):** execute the generated print-combo steps using the existing combo sender; the key is marked long-sent, so release does not also tap.
+- **`SPECIAL_GRAVE` (long cell):** sends its generated repeat feature (three Grave taps). `SPECIAL_TEST` only logs. `SPECIAL_CAPSLOCK`, if placed in a keymap, taps CapsLock then switches down one layer as the Pi handler does. `SPECIAL_QUIT_KEYBOARD` is a safe no-op on ESP32 (there is no process to `sys.exit`).
+- **`ONE_HANDED_*`:** already implemented in Phase 4; Phase 7 regression tests retain its existing arm/consume behaviour.
+
 ### 3.3 Report formats (identical on ESP32; TinyUSB adds the Report ID)
 | Channel | Report ID | Bytes | Layout |
 |---|---|---|---|
@@ -154,8 +161,10 @@ Verified (Phase 4, host-side only, 2026-12-02): `engine_core.c` (the pure state 
 Verified (Phase 4, on hardware, user-reported 2026-12-03): the real ESP-IDF build of the engine files, typing with the engine on the host, and every item of the Phase 4 hardware acceptance checklist ("working perfect"). Not recorded individually: measured numbers (no latency measurement was requested).
 Verified (Phase 5, host-side only, 2026-12-03): the same host test (`python tools/test_engine.py`, ~777k checks, 0 failed, ASan/UBSan) now also runs every `FUNCTION` cell (tap and hold, 17 combo cells in all) and every `SHORTCUT` cell of the real keymap against the generated combo tables, the known values (UNDO = Ctrl+Z, ENTER = Shift+Enter, CLOSE = Ctrl+W, WINDOW_TO_UP = Ctrl+Shift+Tab, WINDOW_TO_LEFT = Win+Ctrl+Left), a combo while a home-row modifier is held (GUI|CTRL+Z, then `activeModifiers = 0`), a combo consuming an armed `ONE_HANDED` modifier, all 6 `MEDIA` cells (consumer report with the right bit, then a zero report, nothing on the keyboard channel), `ACTION_REBOOT` (once, at 300 ms, release sends nothing), no quick tap on any key of any layer reboots, and the two dropped Pi-only entries do nothing. 9 deliberate mutations of the Phase 5 logic (combo ignoring held modifiers, `activeModifiers` not cleared, media bit index instead of mask, no media release, reboot never called, long FUNCTION not swallowing the tap, SHORTCUT using the FUNCTION table, dropped entry rebooting, a tap rebooting) are all caught. `tools/test_gen_keymap.py` gained a check that the bit order of the media report in `hid_report_desc.h` equals the usages documented in `media_keys.py` (20 tests pass; it fails when two usages are swapped). `engine.c` compiles with host gcc (`-Werror=all`, stubbed ESP headers) in the HID and debug variants.
 Verified (Phase 5, on hardware, user-reported 2026-12-03): the real ESP-IDF build of the Phase 5 files and every item of the Phase 5 hardware acceptance checklist ("everything is working correct"): media keys, function and shortcut combos, hold-modifier combo, reboot. Not recorded individually: how `MEDIA_PLAY` (usage 0xB0) behaves in a specific player.
-Verified (Phase 6, host-side only, 2026-12-03): `mouse_core.c` (no ESP includes) driven through the engine by `python tools/test_engine.py` (~795k checks, 0 failed, ASan/UBSan): one 10-count report every 10 ms starting 1 ms after the press and no reports after release; the loop ends 0.2 s later and restarts immediately; signs of all 4 directions; a diagonal is two reports (X then Y) in one pass; speed keys 1 and 4 (2 and 50), release goes back to the default 10 (not to the previous speed), last speed key wins; scroll `wheel`/`pan` of +-2 every 210 ms in all 4 directions; scrolling while moving stalls the move to every 210 ms (the Pi's sleep); left/right click reports at once on press and an all-zero report on release; drag (movement carries the button); right pressed over left replaces the state and movement then carries only the right button; the loop keeps running while a button is held; the mouse keeps reporting while the key scan is frozen by a layer switch; a mouse key never types; the stuck-cursor safety (layer changed while a mouse or click key is held); randomized stress (20k steps: values bounded, everything stops, no button left down). 12 deliberate mutations (speed table, scroll sign, buttons dropped from movement, speed release, loop delay, scroll delay, safety, mouse tick stalling with the freeze, OR instead of replace, loop never ending, merged diagonal, mouse key typing) are all caught. `engine.c` + `mouse_core.c` compile with host gcc (`-Werror=all`, stubbed ESP headers), HID and debug variants (this run caught an `-Werror=enum-compare` problem that would have broken the real build).
-NOT verified (Phase 6): the real ESP-IDF build of the new/changed files; mouse movement, scroll, click and drag on the real host (hardware acceptance checklist in the Phase 6 section); actual cursor feel at each speed.
+Verified (Phase 6, host-side, 2026-12-03): `mouse_core.c` (no ESP includes) driven through the engine by `python tools/test_engine.py` (~795k checks, 0 failed, ASan/UBSan): one 10-count report every 10 ms starting 1 ms after the press and no reports after release; the loop ends 0.2 s later and restarts immediately; signs of all 4 directions; a diagonal is two reports (X then Y) in one pass; speed keys 1 and 4 (2 and 50), release goes back to the default 10 (not to the previous speed), last speed key wins; scroll `wheel`/`pan` of +-2 every 210 ms in all 4 directions; scrolling while moving stalls the move to every 210 ms (the Pi's sleep); left/right click reports at once on press and an all-zero report on release; drag (movement carries the button); right pressed over left replaces the state and movement then carries only the right button; the loop keeps running while a button is held; the mouse keeps reporting while the key scan is frozen by a layer switch; a mouse key never types; the stuck-cursor safety (layer changed while a mouse or click key is held); randomized stress (20k steps: values bounded, everything stops, no button left down). 12 deliberate mutations (speed table, scroll sign, buttons dropped from movement, speed release, loop delay, scroll delay, safety, mouse tick stalling with the freeze, OR instead of replace, loop never ending, merged diagonal, mouse key typing) are all caught. `engine.c` + `mouse_core.c` compile with host gcc (`-Werror=all`, stubbed ESP headers), HID and debug variants (this run caught an `-Werror=enum-compare` problem that would have broken the real build).
+Verified (Phase 6, on hardware, user-reported 2026-12-03): the real ESP-IDF build and every item of the Phase 6 hardware acceptance checklist (movement, diagonal, speeds, click/drag, scrolling, release/no drift) passed.
+Verified (Phase 7, host-side only, 2026-12-03): `engine_core.c` + `mouse_core.c` + the expanded `tools/test_engine_host.c` compile with host GCC (`-Werror`) and pass 818,308 checks, 0 failed. Coverage includes both PRINT arrow combos, SPECIAL_GRAVE repeat, SPECIAL_TEST, safe SPECIAL_QUIT handling, and the complete FK_VALO timed sequence (2 s A, 1 s wait, 300 ms left click, 1 s wait, 2 s D), ordinary typing while the macro key is held, and final keyboard/mouse release. Existing gaming-layer tests verify immediate press reports, row-major 6-key cap, and release/exit safety.
+NOT verified (Phase 7): real ESP-IDF build and Phase 7 hardware acceptance. ESP-IDF is not available in the host environment used for this session; run `idf.py build` and the Phase 7 hardware checklist on the XIAO.
 Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correct); LED polarity; Phase 2 detail items not recorded as measured: the other 37 positions individually, 3-key ghost test.
 
 ---
@@ -170,8 +179,8 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | 3 | Keymap generator + validation | **DONE, host-side verified** (no hardware involved; `tools/gen_keymap.py`, `tools/test_gen_keymap.py`, `main/keymap_generated.h`; Pi defects fixed in the Pi source, see D13-D17) |
 | 4 | Core engine: typing, long press, modifiers, layers | **DONE, verified on hardware** (user ran the whole acceptance checklist, 2026-12-03). `engine_core.c/.h`, `engine.c/.h`, `hid_transport` non-blocking send, `tools/test_engine*`; mirrors the Pi on purpose, deviations listed in the Phase 4 section |
 | 5 | Media, function combos, system actions | **DONE, verified on hardware** (user ran the whole acceptance checklist, 2026-12-03; media report, `FUNCTION_*`, `SHORTCUT_*`, `ACTION_REBOOT`; see the Phase 5 section) |
-| 6 | Mouse | **IMPLEMENTED, host-side verified; hardware acceptance pending** (`mouse_core.c/.h`, hooks in `engine_core.c`, mouse reports in `engine.c`; see the Phase 6 section) |
-| 7 | Gaming layer, macros, special keys | not started |
+| 6 | Mouse | **DONE, verified on hardware** (user-reported: the Phase 6 hardware acceptance checklist passed, 2026-12-03; see the Phase 6 section) |
+| 7 | Gaming layer, macros, special keys | **IMPLEMENTED, host-side verified; hardware acceptance pending** (`engine_core.c/.h`, `tools/test_engine_host.c`; see the Phase 7 section) |
 | 8 | Hardening & polish | not started |
 
 ---
@@ -330,13 +339,13 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 **Pitfalls:** int8 clamp for x/y; send only when state changed or movement is non-zero; release all buttons on layer change or disconnect.
 **Kickoff prompt:** "Phase 6: port mouseManager.py to a polled C state machine; files attached."
 
-**Status: IMPLEMENTED, host-side verified (2026-12-03). Hardware acceptance pending.**
+**Status: DONE, host-side and hardware verified (2026-12-03; hardware checklist passed per user).**
 - Semantics: Section 3.2.1 ("Mouse"). Mirrors `mouseManager.py` (D18), quirks included; deviations below.
 - Files: `main/mouse_core.h/.c` (new; the whole mouseManager port as a polled state machine: `ckb_mouse_main` = `Main`, `ckb_mouse_speed` = `MouseSpeed`, `ckb_mouse_tick` = the `MouseMovementLoop` thread with its phases and sleeps; no ESP includes), `main/engine_core.h/.c` (press -> `Main(x, True)` / `MouseSpeed(n)`, release -> `Main(x, False)` / `MouseSpeed(0)`; the mouse tick runs every scan BEFORE the layer-switch freeze check because the Pi's thread is not stopped by `SwitchLayer`'s sleep; stuck-mouse safety), `main/engine.c` (new `out_mouse`: 5-byte reports `[buttons][x][y][wheel][pan]` into the shared report FIFO, channel 2; the debug build logs every 20th plain move and all clicks/scrolls), `main/CMakeLists.txt` (+`mouse_core.c`), `tools/test_engine_host.c`, `tools/test_engine.py` (+`mouse_core.c`).
 - Rate: the HID endpoint polls every 1 ms (`HID_POLL_MS`), about 1000 reports/s; the mouse sends at most ~200/s (diagonal), so no extra rate limiting is needed beyond the FIFO.
 - Key positions (all **layer 2**, reach it with one `LAYER_UP` tap on layer 1, row 3 col 2): move up (0,2), left (1,1), down (1,2), right (1,3); scroll left (0,5), down (0,6), up (0,7), right (0,8); click left (1,6), right (1,7); speed 1 = slow (2,6), speed 4 = fast (2,7). Row 3 keeps ESC / SPACE / ENTER / BACKSPACE and the layer keys.
 
-**Hardware acceptance checklist (to run):**
+**Hardware acceptance checklist (user-tested on XIAO ESP32-S3; all items passed):**
 1. Layer 2: hold each move key: the cursor moves smoothly in that direction and stops when released (no drift). Hold two neighbours (e.g. right + down): diagonal movement.
 2. Speeds: hold speed 1 (2,6) and a move key: slow. Speed 4 (2,7): fast. Release the speed key: back to the normal speed.
 3. Click: tap left (1,6) and right (1,7): left click / context menu. Hold left click and move: drag (select text or move a window).
@@ -353,10 +362,27 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 
 ### Phase 7 - Gaming layer, macros, special keys
 **Goal:** the remaining behaviours (`L6` gaming, `FK_VALO`, `SPECIAL_*`, `ONE_HANDED_*`, `PRINT_*`).
-**Load:** `main.py` (those handlers incl. `GetActiveKey`), `layers.py`, `engine.c`.
-**Tasks:** gaming-layer direct key mapping (no long-press delay, so it feels instant); macro engine as a list of `{action, delay_ms}` steps run by a timer (no blocking sleeps); `SPECIAL_TEST`; decide per key whether to keep, change or drop.
-**Acceptance:** gaming layer has no added latency versus plain keys (measure press->report); macros run without freezing typing on other keys; a macro cannot leave keys stuck.
+**Load:** `main.py` (those handlers incl. `GetActiveKey` and `Fk_valo`), `layers.py`, `engine_core.c/.h`, `keymap_generated.h`.
+**Tasks:** gaming-layer direct key mapping (no long-press delay); timer-driven `FK_VALO` macro (no blocking sleeps); generated `PRINT_*` combos; `SPECIAL_*` handling; retain and regression-test `ONE_HANDED_*`.
+**Acceptance:** gaming layer reports immediately and supports up to 6 simultaneous usages; macros do not block scans/typing and always release keyboard/mouse state; PRINT/SPECIAL outputs match the generated source data.
 **Kickoff prompt:** "Phase 7: port the gaming layer and macros; list each special/macro key found in main.py first so I can say keep/drop."
+
+**Status: IMPLEMENTED, host-side verified (2026-12-03). Hardware acceptance pending.**
+- Files changed: `firmware/main/engine_core.c/.h` (macro scheduler/state, keyboard report overlay, PRINT/SPECIAL/FK dispatch; macro ticks before the layer-freeze check; macro click is exempt from the mouse no-key-down safety while the click phase is active), `firmware/tools/test_engine_host.c` (Phase 7 regression coverage). `engine.c`, HID descriptors, keymap generator and generated keymap are unchanged.
+- Gaming layer: direct mapping was already implemented in Phase 4 and is retained; host tests confirm immediate report-on-change, row-major ordering, 6-key cap, and zero report when leaving.
+- `FK_VALO`: short release starts the non-blocking sequence described in Section 3.2.2. Macro-held A/D is merged into ordinary keyboard reports. A new macro request while one is active is ignored.
+- `PRINT_LEFT_ARROW` / `PRINT_RIGHT_ARROW`: long press runs the generated print-combo sequence. `SPECIAL_GRAVE`: long press repeats Grave three times. `SPECIAL_TEST`: log-only. `SPECIAL_QUIT_KEYBOARD`: dropped safely because ESP32 firmware cannot exit its process. `SPECIAL_CAPSLOCK` logic is implemented but this key is not present in the current `layers.py` keymap. `ONE_HANDED_*` was already implemented in Phase 4 and remains covered by regression tests.
+- Host verification: GCC `-Werror` build; 818,308 checks, 0 failed. The host test runner's ASan runtime could not reserve shadow memory in this environment, so the successful run was a non-ASan host build. No ESP-IDF toolchain was available for this session.
+
+**Hardware acceptance checklist (to run):**
+1. Layer 6: hold several ordinary keys together (including more than 6); confirm simultaneous output, row-major first-six behaviour, instant response, and no stuck keys after release.
+2. From layer 7, tap `FK_VALO` (row 2, col 0): host sees A held for 2 seconds, a 1-second pause, left click for 300 ms, a 1-second pause, then D held for 2 seconds; typing another key during either hold must still work.
+3. Layer 1: hold row 2, col 4 (`SPECIAL_GRAVE`) for 300 ms: three Grave taps. Verify ordinary quick taps do not trigger the long action.
+4. Hold the `PRINT_LEFT_ARROW` and `PRINT_RIGHT_ARROW` long-press positions (layer 5, row 3, cols 7 and 8): confirm `<-` and `=>` sequences respectively.
+5. Tap `SPECIAL_TEST` (layer 5, row 1, col 0): no HID output. Tap `SPECIAL_QUIT_KEYBOARD` (layer 7, row 0, col 9): firmware remains running.
+6. Verify `ONE_HANDED_*` still arms the selected modifier and consumes it on the next plain key.
+7. Release everything and confirm no keyboard key or mouse button remains held; repeat the macro while changing layers to confirm it continues without blocking.
+
 
 ### Phase 8 - Hardening & polish
 - NKRO option for the gaming layer (needs a descriptor change).
@@ -402,11 +428,14 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | D29 | The mouse state machine ticks on every engine scan, BEFORE the layer-switch freeze check | 2026-12-03 | the Pi's mouse thread keeps running while `SwitchLayer` sleeps |
 | D30 | Stuck-mouse safety: with no key down, stop all mouse actions and release buttons | 2026-12-03 | Pi quirk (deviation 1) can make the cursor run away; the plan asks to release buttons on layer change |
 | D31 | Mouse reports share the keyboard report FIFO and `hid_try_send`; no extra rate limiter | 2026-12-03 | endpoint polls every 1 ms (~1000 reports/s) vs at most ~200 mouse reports/s |
+| D32 | `FK_VALO` is a non-blocking timed state machine: A 2 s, wait 1 s, left click 300 ms, wait 1 s, D 2 s | 2026-12-03 | preserves the original `Fk_valo()` timing without sleeping in the engine; overlapping macro requests are ignored |
+| D33 | Macro-held keyboard usages are overlaid on normal keyboard reports; macro mouse click bypasses the no-key-down mouse safety only while its click phase is active | 2026-12-03 | lets ordinary typing continue during FK_VALO and prevents the safety net from cancelling the macro click |
+| D34 | PRINT uses generated combo steps; SPECIAL_GRAVE repeats 3 times; SPECIAL_TEST logs; SPECIAL_QUIT_KEYBOARD is a no-op on ESP32 | 2026-12-03 | mirrors source semantics where possible; there is no firmware process to exit |
 
 ## 10. Open questions
 - ~~Pin strategy (Phase 0, blocks Phase 2).~~ Resolved: Option A (D5, D7).
 - Resolved `esp_tinyusb` version (blocks nothing if v2).
-- Keep or drop: `FK_VALO`, `SPECIAL_*` (esp. `SPECIAL_QUIT_KEYBOARD`, which has no ESP meaning), `ONE_HANDED_*`, `PRINT_*`. (Brightness keys and `FUNCTION_CLOSE` decided in Phase 3: D14, D15.)
+- Phase 7 decision: keep `FK_VALO`, `PRINT_*`, `SPECIAL_TEST`, `SPECIAL_GRAVE`, and `ONE_HANDED_*`; implement `SPECIAL_CAPSLOCK` semantics if later added to the keymap; safely drop `SPECIAL_QUIT_KEYBOARD` because `sys.exit` has no firmware equivalent. See D32-D34.
 - Brightness keys: re-add in Phase 5 only if the media descriptor is extended (D14).
 - Phase 4/5/6 "Known deviations" (18 items): decide when and in what order to fix them; items 1-3 change behaviour you may already be used to from the Pi (e.g. modifier hold/release), so confirm before changing.
 - `SPECIAL_CAPSLOCK` does `SwitchLayer(-1)` after the tap on the Pi although it is named `CHANGE_TO_LAYER_01`: reproduce as is in Phase 4/7 or fix? It is not used in any layer today.
