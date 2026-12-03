@@ -20,7 +20,7 @@ Port of the Raspberry Pi 5 CustomKeyboard (Python/HID gadget) to **Seeed XIAO ES
 
 ```
 CustomKeyboardESP32S3/
-├── ckb/                          # Main ESP-IDF project (this is the firmware)
+├── firmware/                          # Main ESP-IDF project (this is the firmware)
 │   ├── main/                     # Application source
 │   │   ├── main.c                # Entry point
 │   │   ├── matrix.c/h            # Matrix scanner (Phase 2)
@@ -83,16 +83,33 @@ CustomKeyboardESP32S3/
 
 ## Building & Flashing
 
+
+### first time
+
 ```bash
-cd ckb
+cd firmware
 # Set up ESP-IDF environment (adjust path as needed)
 . $HOME/esp/esp-idf/export.sh   # Linux/macOS
 # or
 $HOME/esp/esp-idf/export.ps1    # Windows PowerShell
+E:/WORK/PROJECT/git/PersonalAssistant/Github/esp-idf/export.ps1
 
 idf.py build
-idf.py -p <PORT> flash monitor
+
+if any error here then:
+CustomKeyboardESP32S3\firmware\managed_components\espressif__esp_tinyusb\tinyusb.c =>
+esp_err_t tinyusb_remote_wakeup(void) =>
+- ESP_RETURN_ON_FALSE(tud_suspended(), ESP_ERR_NOT_ALLOWED, TAG, "USB device is not suspended");
+to
++ ESP_RETURN_ON_FALSE(tud_suspended(), ESP_ERR_INVALID_STATE, TAG, "USB device is not suspended");
+
+idf.py flash 
 ```
+
+### non first time
+
+idf.py build
+idf.py flash 
 
 ## Development Rules
 
