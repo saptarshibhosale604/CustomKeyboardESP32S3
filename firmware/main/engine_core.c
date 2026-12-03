@@ -454,6 +454,13 @@ static void handle_release(ckb_engine_t *e, int r, int c)
         else not_implemented(e, "SHORT", layer, r, c);
         return;
 
+    case CKB_ACT_MODE:
+        if (s->arg1 <= CKB_MODE_BT && e->out.mode) {
+            logf_(e, "[MODE] request %s", s->arg1 == CKB_MODE_USB ? "USB" : "BLE");
+            e->out.mode(e->out.ctx, s->arg1);
+        }
+        return;
+
     case CKB_ACT_LAYER_UP:
         switch_layer(e, +1, 0);
         return;

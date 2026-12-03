@@ -43,6 +43,7 @@ enum ckb_act_e {
     CKB_ACT_LAYER_GOTO = 16,  // arg1 = target layer as written (engine clamps; 0 = no-op), arg2 = CKB_LSPELL_*
     CKB_ACT_LAYER_TEMP = 17,  // arg1 = 1 or 2 (LAYER_TEMP_LAYER_UP_01/02); long map only
     CKB_ACT_DROPPED = 18,  // arg1 = CKB_DROPPED_*; Pi-only entry, no ESP behaviour (no-op)
+    CKB_ACT_MODE = 19,  // arg1 = CKB_MODE_USB / CKB_MODE_BT; select HID transport on tap
 };
 
 // Modifier MASKS (bits of the modifier byte). Never mix them with the usage ids below.
@@ -177,6 +178,11 @@ enum ckb_fk_e {
 
 enum ckb_action_e {
     CKB_ACTION_REBOOT = 0,
+};
+
+enum ckb_mode_e {
+    CKB_MODE_USB = 0,  // USB HID (default)
+    CKB_MODE_BT = 1,   // Bluetooth Low Energy HID
 };
 
 // Pi-only entries: kept in the tables so names round-trip, no-ops on the ESP
@@ -608,8 +614,8 @@ static const ckb_cell_t ckb_short[CKB_NUM_LAYERS][CKB_ROWS][CKB_COLS] CKB_KM_UNU
             {CKB_ACT_SPECIAL, CKB_SPECIAL_QUIT_KEYBOARD, 0},  /* SPECIAL_QUIT_KEYBOARD */
         },
         { /* row 1 */
-            {CKB_ACT_NONE, 0, 0},  /* - */
-            {CKB_ACT_NONE, 0, 0},  /* - */
+            {CKB_ACT_MODE, CKB_MODE_USB, 0},  /* MODE_USB */
+            {CKB_ACT_MODE, CKB_MODE_BT, 0},  /* MODE_BT */
             {CKB_ACT_NONE, 0, 0},  /* - */
             {CKB_ACT_NONE, 0, 0},  /* - */
             {CKB_ACT_NONE, 0, 0},  /* - */
@@ -1041,7 +1047,7 @@ static const char *const ckb_short_names[CKB_NUM_LAYERS][CKB_ROWS][CKB_COLS] CKB
     },
     [6] = {
         { "LAYER_CHANGE_1", "LAYER_CHANGE_2", "LAYER_CHANGE_3", "LAYER_CHANGE_4", "LAYER_CHANGE_5", "LAYER_CHANGE_6", "LAYER_CHANGE_7", "LAYER_CHANGE_8", "LAYER_CHANGE_9", "SPECIAL_QUIT_KEYBOARD" },
-        { "", "", "", "", "", "", "LAYER_CHANGE_BASE", "LAYER_CHANGE_GAMING", "", "" },
+        { "MODE_USB", "MODE_BT", "", "", "", "", "LAYER_CHANGE_BASE", "LAYER_CHANGE_GAMING", "", "" },
         { "FK_VALO", "", "", "", "", "", "", "", "", "" },
         { "ESC", "SPACE", "LAYER_UP", "", "", "LAYER_DOWN", "ENTER", "BACKSPACE", "", "" },
     },

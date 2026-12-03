@@ -7,6 +7,7 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "nvs.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -84,7 +85,7 @@ static void drain_reports(void)
             return;                                     // try again on the next tick
         }
         if (res == HID_SEND_NOT_MOUNTED && !s_warned_unmounted) {
-            ESP_LOGW(TAG, "USB host not mounted: reports are dropped");
+            ESP_LOGW(TAG, "HID host not connected: reports are dropped");
             s_warned_unmounted = true;
         } else if (res == HID_SEND_OK) {
             s_warned_unmounted = false;
@@ -134,6 +135,30 @@ static void out_reboot(void *ctx)
     esp_restart();
 }
 
+// MODE_USB / MODE_BT are saved in NVS before reboot so the selected transport
+// is active from the next boot. A missing/invalid value defaults to USB in main.c.
+static void out_mode(void *ctx, uint8_t mode)
+{
+    (void)ctx;
+    if (mode > HID_MODE_BLE) return;
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("ckb", NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "hid_mode", mode);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cannot save HID mode %u: %s; staying in current mode", mode, esp_err_to_name(err));
+        return;
+    }
+
+    ESP_LOGI(TAG, "HID mode changed to %s; restarting", mode == HID_MODE_USB ? "USB" : "BLE");
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
 static void engine_task(void *arg)
 {
     QueueHandle_t queue = (QueueHandle_t)arg;
@@ -170,7 +195,7 @@ void engine_start(void)
         ESP_LOGE(TAG, "matrix init failed, engine not started");
         return;
     }
-    const ckb_out_t out = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mouse = out_mouse, .log = engine_log, .ctx = NULL };
+    const ckb_out_t out = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mode = out_mode, .mouse = out_mouse, .log = engine_log, .ctx = NULL };
     ckb_engine_init(&s_engine, &out);
     xTaskCreate(engine_task, "engine", 4096, queue, 5, NULL);
 }

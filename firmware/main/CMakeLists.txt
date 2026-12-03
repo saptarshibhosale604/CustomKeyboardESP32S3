@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "main.c" "usb_descriptors.c" "hid_transport.c" "matrix.c" "engine.c" "engine_core.c" "mouse_core.c"
     INCLUDE_DIRS "."
-    REQUIRES driver esp_timer
+    REQUIRES driver esp_timer bt esp_hid nvs_flash
 )
 
 # Debug build: idf.py ... -DCKB_NO_USB=1  (TinyUSB is not started, logs go to USB-Serial/JTAG)

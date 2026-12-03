@@ -28,6 +28,7 @@ typedef struct {
     void (*kbd)(void *ctx, const uint8_t report[8]);   // one keyboard HID report (Keyboard._send_report)
     void (*media)(void *ctx, uint16_t mask);           // one consumer report, report ID 3 (Media._send_report)
     void (*reboot)(void *ctx);                         // ACTION_REBOOT (PiReboot)
+    void (*mode)(void *ctx, uint8_t mode);              // MODE_USB / MODE_BT transport selection
     ckb_mouse_report_fn mouse;                         // one relative mouse report, report ID 2
     void (*log)(void *ctx, const char *line);          // optional, one line without newline
     void *ctx;

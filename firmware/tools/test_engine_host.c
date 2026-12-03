@@ -36,6 +36,7 @@ typedef struct { uint32_t t; uint16_t mask; } mrec_t;
 static mrec_t  g_med[1000];
 static size_t  g_nmed;
 static int     g_reboots;
+static int     g_mode_requests[2];
 
 static void out_media(void *ctx, uint16_t mask)
 {
@@ -44,6 +45,7 @@ static void out_media(void *ctx, uint16_t mask)
 }
 
 static void out_reboot(void *ctx) { (void)ctx; g_reboots++; }
+static void out_mode(void *ctx, uint8_t mode) { (void)ctx; if (mode < 2) g_mode_requests[mode]++; }
 
 typedef struct { uint32_t t; uint8_t buttons; int8_t x, y, wheel, pan; } ms_t;
 static ms_t    g_ms[200000];
@@ -79,11 +81,12 @@ static ckb_engine_t E;
 
 static void reset(void)
 {
-    ckb_out_t o = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mouse = out_mouse, .log = out_log, .ctx = NULL };
+    ckb_out_t o = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mode = out_mode, .mouse = out_mouse, .log = out_log, .ctx = NULL };
     ckb_engine_init(&E, &o);
     g_nrep = 0;
     g_nmed = 0;
     g_reboots = 0;
+    memset(g_mode_requests, 0, sizeof g_mode_requests);
     g_nms = 0;
     g_now = 1000;                       // not 0, like a real uptime
 }
@@ -539,6 +542,23 @@ static void test_media_keys(void)
                     CHECK(g_nmed == 0, "blank long cell: the held media key sends nothing (Pi swallow), got %zu", g_nmed);
                     return;
                 }
+}
+
+
+static void test_transport_mode_keys(void)
+{
+    BEGIN("Layer 7 transport selectors: short tap on row 1 col 0 requests USB; col 1 requests BLE");
+    reset();
+    E.layer = CKB_LAYER_CHANGE_LAYER;
+    tap_for(1, 0, 30);
+    CHECK(g_mode_requests[CKB_MODE_USB] == 1, "MODE_USB tap did not request USB mode");
+    CHECK(g_mode_requests[CKB_MODE_BT] == 0, "MODE_USB tap also requested BLE mode");
+
+    reset();
+    E.layer = CKB_LAYER_CHANGE_LAYER;
+    tap_for(1, 1, 30);
+    CHECK(g_mode_requests[CKB_MODE_BT] == 1, "MODE_BT tap did not request BLE mode");
+    CHECK(g_mode_requests[CKB_MODE_USB] == 0, "MODE_BT tap also requested USB mode");
 }
 
 static void test_reboot_and_dropped(void)
@@ -1006,6 +1026,7 @@ int main(int argc, char **argv)
     test_combo_consumes_armed_modifier();
     test_media_keys();
     test_reboot_and_dropped();
+    test_transport_mode_keys();
     test_mouse_move_timing();
     test_mouse_directions_and_diagonal();
     test_mouse_speed();

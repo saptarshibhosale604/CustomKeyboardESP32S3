@@ -9,9 +9,9 @@ Reads the Pi project's data modules (they are the single source of truth):
     HIDKeyboard/keyboard_keys.py KEY_* usage ids and modifier masks
     HIDMedia/media_keys.py       KEY_MEDIA_* bit masks
 
-and writes main/keymap_generated.h: key/modifier/media enums, one
+and writes main/keymap_generated.h: key/modifier/media/mode enums, one
 {action_type, arg1, arg2} cell per key position for every layer (short and long),
-and the combo tables.  Nothing in the C header is ever edited by hand.
+and the combo tables. The ESP32-S3 MODE_USB/MODE_BT short cells are a target-specific overlay. Nothing in the C header is ever edited by hand.
 
 Validation mirrors how main.py resolves a name (prefix dispatch, separately for
 a tap = HandleLayerXRelease and a hold = HandleLayerXHold), so every cell that would
@@ -87,6 +87,7 @@ ACT_TYPES = [
     ("LAYER_GOTO",     "arg1 = target layer as written (engine clamps; 0 = no-op), arg2 = CKB_LSPELL_*"),
     ("LAYER_TEMP",     "arg1 = 1 or 2 (LAYER_TEMP_LAYER_UP_01/02); long map only"),
     ("DROPPED",        "arg1 = CKB_DROPPED_*; Pi-only entry, no ESP behaviour (no-op)"),
+    ("MODE",           "arg1 = CKB_MODE_USB / CKB_MODE_BT; select HID transport on tap"),
 ]
 ACT_NAMES = [n for n, _ in ACT_TYPES]
 
@@ -509,6 +510,10 @@ def resolve(name, ctx, km, src, notes):
         except Bad as b:
             raise Bad(b.kind, "gaming layer only supports plain keys and LAYER_UP/DOWN: " + b.msg)
 
+    if name in ("MODE_USB", "MODE_BT"):
+        _need_ctx(name, ctx, ("short",), "transport mode selection is a tap action")
+        return Action("MODE", "CKB_" + name, 0)
+
     if name.startswith("LAYER_"):
         return _layer_action(name, ctx, src, notes)
 
@@ -666,6 +671,17 @@ def build(src: Source):
     rep, km = Report(), Keymap()
     _build_constants(src, rep, km)
     _build_combos(src, rep, km)
+    # ESP32-S3 transport controls are target-specific additions to Layer 7. Keep
+    # the Raspberry Pi reference files untouched and reserve these two cells.
+    layer = src.layer_change
+    entry = src.short_map.get(layer)
+    layout = entry.get("layout") if isinstance(entry, dict) else None
+    if (isinstance(layout, (list, tuple)) and len(layout) > 1
+            and isinstance(layout[1], (list, tuple)) and len(layout[1]) >= 2):
+        overlay = [list(row) if isinstance(row, (list, tuple)) else row for row in layout]
+        overlay[1][0] = "MODE_USB"
+        overlay[1][1] = "MODE_BT"
+        entry["layout"] = overlay
     _build_layers(src, rep, km)
     return rep, km
 
@@ -736,6 +752,7 @@ def emit(km: Keymap, src: Source) -> str:
     _enum(w, "ckb_mouse_e", [("CKB_MOUSE_" + n, i, None) for i, n in enumerate(KNOWN_MOUSE)])
     _enum(w, "ckb_fk_e", [("CKB_" + n, i, None) for i, n in enumerate(KNOWN_FK)])
     _enum(w, "ckb_action_e", [("CKB_" + n, i, None) for i, n in enumerate(KNOWN_ACTIONS)])
+    _enum(w, "ckb_mode_e", [("CKB_MODE_USB", 0, "USB HID (default)"), ("CKB_MODE_BT", 1, "Bluetooth Low Energy HID")])
     _enum(w, "ckb_dropped_e", [("CKB_DROPPED_" + n, i, None) for i, n in enumerate(DROPPED_PI_ONLY)],
           "Pi-only entries: kept in the tables so names round-trip, no-ops on the ESP")
     _enum(w, "ckb_lspell_e", [("CKB_LSPELL_NUM", 0, "LAYER_CHANGE_<n>")] +
