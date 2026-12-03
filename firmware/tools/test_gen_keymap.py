@@ -255,6 +255,20 @@ class RealSources(unittest.TestCase):
         for c, v in self.src.media.items():
             self.assertEqual(1 << h.sym["CKB_" + c[4:]], v)
 
+    def test_media_descriptor_bit_order_matches_media_keys(self):
+        """The consumer report's bit N must be the usage media_keys.py documents for bit N (Phase 5)."""
+        desc = HERE.parent / "main" / "hid_report_desc.h"
+        if not desc.is_file():
+            self.skipTest("main/hid_report_desc.h not found")
+        found = re.findall(r"0x09,\s*0x([0-9A-Fa-f]{2}),\s*//[^\n]*?bit\s+(\d+)", desc.read_text())
+        usage_by_bit = {int(b): int(u, 16) for u, b in found}
+        expected = {"MEDIA_VOLUME_UP": 0xE9, "MEDIA_VOLUME_DOWN": 0xEA, "MEDIA_MUTE": 0xE2, "MEDIA_PLAY": 0xB0,
+                    "MEDIA_PAUSE": 0xB1, "MEDIA_NEXT_TRACK": 0xB5, "MEDIA_PREV_TRACK": 0xB6, "MEDIA_STOP": 0xB7}
+        self.assertEqual(len(usage_by_bit), 8, "could not read the 8 media usages from hid_report_desc.h")
+        for name, bit in self.km.media:
+            self.assertIn(name, expected, name)
+            self.assertEqual(usage_by_bit[bit], expected[name], "%s: bit %d is usage 0x%02X in the descriptor" % (name, bit, usage_by_bit[bit]))
+
     @unittest.skipUnless(shutil.which("gcc") or shutil.which("cc"), "no host C compiler")
     def test_header_compiles(self):
         cc = shutil.which("gcc") or shutil.which("cc")

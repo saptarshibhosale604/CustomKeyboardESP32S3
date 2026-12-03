@@ -17,6 +17,14 @@
 
 _Static_assert(CKB_ROWS == CKB_ENGINE_ROWS && CKB_COLS == CKB_ENGINE_COLS, "engine and keymap dimensions differ");
 
+#define MOUSE_ORDER_OK(a, b) ((int)(a) == (int)(b))
+_Static_assert(MOUSE_ORDER_OK(CKB_MOUSE_MOVE_UP, CKB_MCMD_MOVE_UP) && MOUSE_ORDER_OK(CKB_MOUSE_MOVE_DOWN, CKB_MCMD_MOVE_DOWN) &&
+               MOUSE_ORDER_OK(CKB_MOUSE_MOVE_LEFT, CKB_MCMD_MOVE_LEFT) && MOUSE_ORDER_OK(CKB_MOUSE_MOVE_RIGHT, CKB_MCMD_MOVE_RIGHT) &&
+               MOUSE_ORDER_OK(CKB_MOUSE_SCROLL_UP, CKB_MCMD_SCROLL_UP) && MOUSE_ORDER_OK(CKB_MOUSE_SCROLL_DOWN, CKB_MCMD_SCROLL_DOWN) &&
+               MOUSE_ORDER_OK(CKB_MOUSE_SCROLL_LEFT, CKB_MCMD_SCROLL_LEFT) && MOUSE_ORDER_OK(CKB_MOUSE_SCROLL_RIGHT, CKB_MCMD_SCROLL_RIGHT) &&
+               MOUSE_ORDER_OK(CKB_MOUSE_CLICK_LEFT, CKB_MCMD_CLICK_LEFT) && MOUSE_ORDER_OK(CKB_MOUSE_CLICK_RIGHT, CKB_MCMD_CLICK_RIGHT),
+               "generated CKB_MOUSE_* order differs from ckb_mouse_cmd_t");
+
 #define LIDX(layer) CKB_LAYER_INDEX(layer)
 
 // ------------------------------------------------------------------------------------------------
@@ -50,6 +58,27 @@ static void send_key(ckb_engine_t *e, uint8_t mods, uint8_t key)
     uint8_t up[8]   = { 0 };
     kbd_report(e, down);
     kbd_report(e, up);
+}
+
+// Media.send_key(mask): consumer report with the key bits, then an all-zero one.
+static void media_send_key(ckb_engine_t *e, uint16_t mask)
+{
+    if (e->out.media) {
+        e->out.media(e->out.ctx, mask);
+        e->out.media(e->out.ctx, 0);
+    }
+}
+
+// FUNCTION_* and SHORTCUT_* (main.py): the taps of the combo, the first one with activeModifiers OR-ed in
+// (FUNCTION: `activeModifiers |= mod`; SHORTCUT: `current_modifiers = activeModifiers`), then
+// `activeModifiers = 0`. oneHandedMode is NOT touched.
+static void run_combo(ckb_engine_t *e, const ckb_combo_t *combo)
+{
+    for (uint8_t i = 0; i < combo->nsteps; i++) {
+        const ckb_step_t *st = &ckb_combo_steps[combo->first_step + i];
+        send_key(e, (uint8_t)(st->mods | (i == 0 ? e->active_mods : 0)), st->key);
+    }
+    e->active_mods = 0;
 }
 
 // Keyboard.hold_key(modifiers): one report, no release.
@@ -118,9 +147,13 @@ static void handle_press(ckb_engine_t *e, int r, int c)
     logf_(e, "[L%d PRESS] (%d,%d) tap=%s hold=%s activeModifiers=0x%02X", layer, r, c,
           name_short(layer, r, c), name_long(layer, r, c), e->active_mods);
 
-    if (s->type == CKB_ACT_MOUSE || s->type == CKB_ACT_MOUSE_SPEED) {
-        logf_(e, "[TODO] mouse %s: not implemented yet (Phase 6)", name_short(layer, r, c));
-        return;
+    // MOUSE_SPEED_n -> MouseSpeed(n); any other MOUSE_x -> mouseManager.Main(x, True)
+    if (s->type == CKB_ACT_MOUSE_SPEED) {
+        logf_(e, "[MOUSE] %s", name_short(layer, r, c));
+        ckb_mouse_speed(&e->mouse, s->arg1);
+    } else if (s->type == CKB_ACT_MOUSE) {
+        logf_(e, "[MOUSE] True: %s", name_short(layer, r, c));
+        ckb_mouse_main(&e->mouse, (ckb_mouse_cmd_t)s->arg1, true, e->t);
     }
 }
 
@@ -145,10 +178,28 @@ static void handle_hold(ckb_engine_t *e, int r, int c)
     const ckb_cell_t *l = &ckb_long[LIDX(layer)][r][c];
     switch (l->type) {
     case CKB_ACT_FUNCTION:
+        logf_(e, "[SEND] LONG FUNCTIONAL COMBO %s", name_long(layer, r, c));
+        if (l->arg1 < CKB_NUM_FUNCTION_COMBOS) {
+            run_combo(e, &ckb_function_combos[l->arg1]);
+        }
+        e->long_sent[r][c] = true;
+        return;
+
     case CKB_ACT_ACTION:
+        logf_(e, "[SEND] LONG ACTION COMBO %s", name_long(layer, r, c));
+        e->long_sent[r][c] = true;
+        if (l->arg1 == CKB_ACTION_REBOOT && e->out.reboot) {
+            e->out.reboot(e->out.ctx);                  // PiReboot() -> esp_restart()
+        }
+        return;
+
+    case CKB_ACT_DROPPED:                               // ACTION_SHUTDOWN, FUNCTION_PRINT_SSH_CMD: Pi only
+        logf_(e, "[DROP] LONG %s: Pi-only, ignored", name_long(layer, r, c));
+        e->long_sent[r][c] = true;
+        return;
+
     case CKB_ACT_PRINT:
     case CKB_ACT_SPECIAL:
-    case CKB_ACT_DROPPED:
         not_implemented(e, "LONG", layer, r, c);
         e->long_sent[r][c] = true;
         return;
@@ -271,12 +322,36 @@ static void handle_release(ckb_engine_t *e, int r, int c)
         }
         return;
 
-    case CKB_ACT_FK:
     case CKB_ACT_FUNCTION:
-    case CKB_ACT_MEDIA:
+        logf_(e, "[SEND] SHORT FUNCTIONAL COMBO %s", name_short(layer, r, c));
+        if (s->arg1 < CKB_NUM_FUNCTION_COMBOS) {
+            run_combo(e, &ckb_function_combos[s->arg1]);
+        }
+        return;
+
     case CKB_ACT_SHORTCUT:
-    case CKB_ACT_MOUSE:
-    case CKB_ACT_MOUSE_SPEED:
+        logf_(e, "[INFO] SHORT %s", name_short(layer, r, c));
+        if (s->arg1 < CKB_NUM_SHORTCUT_COMBOS) {
+            run_combo(e, &ckb_shortcut_combos[s->arg1]);
+        }
+        return;
+
+    case CKB_ACT_MEDIA:                                 // activeModifiers is not involved
+        logf_(e, "[SEND] SHORT %s", name_short(layer, r, c));
+        media_send_key(e, CKB_MEDIA_MASK(s->arg1));
+        return;
+
+    case CKB_ACT_MOUSE_SPEED:                           // release: MouseSpeed(0) = back to the default
+        logf_(e, "[MOUSE] release %s", name_short(layer, r, c));
+        ckb_mouse_speed(&e->mouse, 0);
+        return;
+
+    case CKB_ACT_MOUSE:                                 // release: mouseManager.Main(x, False)
+        logf_(e, "[MOUSE] False: %s", name_short(layer, r, c));
+        ckb_mouse_main(&e->mouse, (ckb_mouse_cmd_t)s->arg1, false, e->t);
+        return;
+
+    case CKB_ACT_FK:
         not_implemented(e, "SHORT", layer, r, c);
         return;
 
@@ -362,6 +437,7 @@ void ckb_engine_init(ckb_engine_t *e, const ckb_out_t *out)
     if (out) {
         e->out = *out;
     }
+    ckb_mouse_init(&e->mouse, out ? out->mouse : NULL, out ? out->ctx : NULL);
     e->layer = 1;
     e->fallback_layer = 1;
 }
@@ -378,13 +454,12 @@ uint8_t ckb_engine_layer(const ckb_engine_t *e)
     return e->layer;
 }
 
-// One iteration of MainLoop().
-void ckb_engine_scan(ckb_engine_t *e, uint32_t now_ms)
+// One iteration of MainLoop(). Returns false while SwitchLayer's sleep is on.
+static bool scan_keys(ckb_engine_t *e, uint32_t now_ms)
 {
-    e->t = now_ms;
     if (e->frozen) {
         if ((int32_t)(now_ms - e->frozen_until) < 0) {
-            return;                                     // still "sleeping" in SwitchLayer
+            return false;                               // still "sleeping" in SwitchLayer
         }
         e->frozen = false;
     }
@@ -423,5 +498,31 @@ void ckb_engine_scan(ckb_engine_t *e, uint32_t now_ms)
             e->game_report_valid = false;               // force the first gaming report out
         }
         gaming_update(e);
+    }
+    return true;
+}
+
+// One engine step: the mouse "thread" runs on its own clock (the Pi's SwitchLayer sleep does not stop it),
+// then one iteration of the key loop.
+void ckb_engine_scan(ckb_engine_t *e, uint32_t now_ms)
+{
+    e->t = now_ms;
+    ckb_mouse_tick(&e->mouse, now_ms);
+
+    if (!scan_keys(e, now_ms)) {
+        return;
+    }
+
+    // Not in mouseManager.py: with every key up nothing may keep the cursor moving or a button pressed
+    // (a mouse key released after a layer change would otherwise look up the wrong cell and never stop it).
+    if (ckb_mouse_active(&e->mouse)) {
+        bool any_down = false;
+        for (int r = 0; r < CKB_ENGINE_ROWS; r++)
+            for (int c = 0; c < CKB_ENGINE_COLS; c++)
+                if (e->now[r][c]) any_down = true;
+        if (!any_down) {
+            logf_(e, "[MOUSE] no key down: stopping stuck mouse action");
+            ckb_mouse_stop_all(&e->mouse);
+        }
     }
 }

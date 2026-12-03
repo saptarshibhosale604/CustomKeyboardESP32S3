@@ -32,6 +32,32 @@ static void out_kbd(void *ctx, const uint8_t rep[8])
     }
 }
 
+typedef struct { uint32_t t; uint16_t mask; } mrec_t;
+static mrec_t  g_med[1000];
+static size_t  g_nmed;
+static int     g_reboots;
+
+static void out_media(void *ctx, uint16_t mask)
+{
+    (void)ctx;
+    if (g_nmed < sizeof g_med / sizeof g_med[0]) { g_med[g_nmed].t = g_now; g_med[g_nmed].mask = mask; g_nmed++; }
+}
+
+static void out_reboot(void *ctx) { (void)ctx; g_reboots++; }
+
+typedef struct { uint32_t t; uint8_t buttons; int8_t x, y, wheel, pan; } ms_t;
+static ms_t    g_ms[200000];
+static size_t  g_nms;
+
+static void out_mouse(void *ctx, uint8_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan)
+{
+    (void)ctx;
+    if (g_nms < sizeof g_ms / sizeof g_ms[0]) {
+        g_ms[g_nms] = (ms_t){ g_now, buttons, x, y, wheel, pan };
+        g_nms++;
+    }
+}
+
 static void out_log(void *ctx, const char *line)
 {
     (void)ctx;
@@ -53,9 +79,12 @@ static ckb_engine_t E;
 
 static void reset(void)
 {
-    ckb_out_t o = { .kbd = out_kbd, .log = out_log, .ctx = NULL };
+    ckb_out_t o = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mouse = out_mouse, .log = out_log, .ctx = NULL };
     ckb_engine_init(&E, &o);
     g_nrep = 0;
+    g_nmed = 0;
+    g_reboots = 0;
+    g_nms = 0;
     g_now = 1000;                       // not 0, like a real uptime
 }
 
@@ -70,6 +99,14 @@ static void run_until(uint32_t t)
 
 static void press(int r, int c)   { ckb_engine_set_key(&E, r, c, true);  ckb_engine_scan(&E, g_now); }
 static void release(int r, int c) { ckb_engine_set_key(&E, r, c, false); ckb_engine_scan(&E, g_now); }
+
+// two keys that go down in the same scan (a real simultaneous press)
+static void press2(int r1, int c1, int r2, int c2)
+{
+    ckb_engine_set_key(&E, r1, c1, true);
+    ckb_engine_set_key(&E, r2, c2, true);
+    ckb_engine_scan(&E, g_now);
+}
 
 // press at now, release after `ms`
 static void tap_for(int r, int c, uint32_t ms)
@@ -362,6 +399,425 @@ static void test_gaming_exit_safety(void)
     CHECK(rep_is(g_nrep - 1, 0, 0, 0), "last report must be zero, key must not stay held");
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Phase 5: FUNCTION / SHORTCUT / MEDIA / ACTION
+// ---------------------------------------------------------------------------------------------
+// expected taps of a combo straight from the generated tables
+static void expect_combo(const ckb_combo_t *cb, uint8_t extra_mods, const char *what)
+{
+    CHECK(g_nrep == 2u * cb->nsteps, "%s: expected %u reports, got %zu", what, 2u * cb->nsteps, g_nrep);
+    for (uint8_t i = 0; i < cb->nsteps && 2u * i + 1 < g_nrep; i++) {
+        const ckb_step_t *st = &ckb_combo_steps[cb->first_step + i];
+        uint8_t mods = (uint8_t)(st->mods | (i == 0 ? extra_mods : 0));
+        CHECK(rep_is(2u * i, mods, st->key, 0) && rep_is(2u * i + 1, 0, 0, 0), "%s: step %u wrong", what, i);
+    }
+}
+
+static void test_function_and_shortcut_cells(void)
+{
+    BEGIN("every FUNCTION (tap and hold) and SHORTCUT (tap) cell of the keymap types its combo");
+    int n = 0;
+    for (int L = 1; L <= CKB_MAX_LAYER; L++) {
+        if (L == CKB_GAMING_LAYER) continue;
+        for (int i = 0; i < CKB_ROWS; i++)
+            for (int j = 0; j < CKB_COLS; j++) {
+                const ckb_cell_t *sc = &ckb_short[L - 1][i][j], *lc = &ckb_long[L - 1][i][j];
+                if (sc->type == CKB_ACT_FUNCTION || sc->type == CKB_ACT_SHORTCUT) {
+                    reset(); E.layer = (uint8_t)L;
+                    tap_for(i, j, 40);
+                    expect_combo(sc->type == CKB_ACT_FUNCTION ? &ckb_function_combos[sc->arg1] : &ckb_shortcut_combos[sc->arg1],
+                                 0, ckb_short_names[L - 1][i][j]);
+                    CHECK(E.active_mods == 0, "activeModifiers must be 0 after a combo");
+                    n++;
+                }
+                if (lc->type == CKB_ACT_FUNCTION) {
+                    reset(); E.layer = (uint8_t)L;
+                    press(i, j);
+                    run_until(g_now + 305);
+                    expect_combo(&ckb_function_combos[lc->arg1], 0, ckb_long_names[L - 1][i][j]);
+                    release(i, j);
+                    CHECK(g_nrep == 2u * ckb_function_combos[lc->arg1].nsteps, "release after a long FUNCTION must send nothing");
+                    n++;
+                }
+            }
+    }
+    CHECK(n >= 8, "only %d combo cells found", n);
+    printf("      %d combo cells checked\n", n);
+}
+
+static void test_combo_values(void)
+{
+    BEGIN("known combos: UNDO = Ctrl+Z, ENTER = Shift+Enter, WINDOW_TO_UP = Ctrl+Shift+Tab, WINDOW_TO_LEFT = Win+Ctrl+Left");
+    CHECK(CKB_NUM_FUNCTION_COMBOS >= 8 && CKB_NUM_SHORTCUT_COMBOS == 4, "combo counts");
+    const ckb_combo_t *c;
+    c = &ckb_function_combos[CKB_FUNCTION_UNDO];
+    CHECK(c->nsteps == 1 && ckb_combo_steps[c->first_step].mods == CKB_MOD_LEFT_CTRL && ckb_combo_steps[c->first_step].key == CKB_KEY_Z, "UNDO");
+    c = &ckb_function_combos[CKB_FUNCTION_ENTER];
+    CHECK(c->nsteps == 1 && ckb_combo_steps[c->first_step].mods == CKB_MOD_LEFT_SHIFT && ckb_combo_steps[c->first_step].key == CKB_KEY_ENTER, "ENTER");
+    c = &ckb_function_combos[CKB_FUNCTION_CLOSE];
+    CHECK(c->nsteps == 1 && ckb_combo_steps[c->first_step].mods == CKB_MOD_LEFT_CTRL && ckb_combo_steps[c->first_step].key == CKB_KEY_W, "CLOSE = Ctrl+W (D15)");
+    c = &ckb_shortcut_combos[CKB_SHORTCUT_SWITCH_WINDOW_TO_UP];
+    CHECK(c->nsteps == 1 && ckb_combo_steps[c->first_step].mods == (CKB_MOD_LEFT_CTRL | CKB_MOD_LEFT_SHIFT) && ckb_combo_steps[c->first_step].key == CKB_KEY_TAB, "TO_UP");
+    c = &ckb_shortcut_combos[CKB_SHORTCUT_SWITCH_WINDOW_TO_LEFT];
+    CHECK(c->nsteps == 1 && ckb_combo_steps[c->first_step].mods == (CKB_MOD_LEFT_GUI | CKB_MOD_LEFT_CTRL) && ckb_combo_steps[c->first_step].key == CKB_KEY_LEFT, "TO_LEFT");
+}
+
+static void test_combo_with_held_modifier(void)
+{
+    BEGIN("FUNCTION while a home-row modifier is held: the held modifier is OR-ed in, then activeModifiers = 0 (Pi)");
+    int mr, mc, zr, zc;
+    CHECK(find(1, 1, CKB_ACT_MODIFIER, CKB_MOD_LEFT_GUI, &mr, &mc), "no LEFT_GUI hold");
+    CHECK(find(1, 1, CKB_ACT_FUNCTION, CKB_FUNCTION_UNDO, &zr, &zc), "no UNDO on a long cell of layer 1");
+    press(mr, mc);
+    run_until(g_now + 310);                              // [GUI]
+    size_t base = g_nrep;
+    press(zr, zc);
+    run_until(g_now + 310);                              // long FUNCTION_UNDO
+    CHECK(g_nrep == base + 2 && rep_is(base, CKB_MOD_LEFT_GUI | CKB_MOD_LEFT_CTRL, CKB_KEY_Z, 0) && rep_is(base + 1, 0, 0, 0),
+          "expected GUI|CTRL+Z (n=%zu)", g_nrep);
+    CHECK(E.active_mods == 0 && E.is_modifier_hold, "activeModifiers cleared, isModifierHold still set (Pi quirk)");
+    release(zr, zc);
+    release(mr, mc);
+    CHECK(rep_is(g_nrep - 1, 0, 0, 0), "everything released at the end");
+}
+
+static void test_combo_consumes_armed_modifier(void)
+{
+    BEGIN("ONE_HANDED armed, then a FUNCTION combo: it carries the armed modifier and consumes it");
+    int hr = -1, hc = -1, hl = 0, fr = -1, fc = -1;
+    for (int L = 1; L <= 5 && hr < 0; L++)
+        if (find(L, 1, CKB_ACT_ONE_HANDED_MOD, -1, &hr, &hc)) hl = L;
+    CHECK(hr >= 0, "no ONE_HANDED cell");
+    if (hr < 0) return;
+    uint8_t mask = ckb_long[hl - 1][hr][hc].arg1;
+    int have_fn = 0;
+    for (int L = 1; L <= 5 && !have_fn; L++)             // a FUNCTION tap on the same layer, if there is one
+        if (L == hl && find(L, 0, CKB_ACT_FUNCTION, -1, &fr, &fc)) have_fn = 1;
+    if (!have_fn) { printf("      (no FUNCTION tap cell on layer %d, skipped)\n", hl); return; }
+    E.layer = (uint8_t)hl;
+    tap_for(hr, hc, 400);
+    CHECK(E.active_mods == mask, "not armed");
+    tap_for(fr, fc, 40);
+    CHECK(g_nrep >= 2 && (g_rep[0].r[0] & mask) == mask, "combo must carry the armed modifier (mods=%02X)", g_nrep ? g_rep[0].r[0] : 0);
+    CHECK(E.active_mods == 0, "armed modifier must be consumed");
+}
+
+static void test_media_keys(void)
+{
+    BEGIN("every MEDIA cell: tap sends the consumer bit, then a zero report, nothing on the keyboard channel");
+    int n = 0;
+    for (int L = 1; L <= CKB_MAX_LAYER; L++) {
+        if (L == CKB_GAMING_LAYER) continue;
+        for (int i = 0; i < CKB_ROWS; i++)
+            for (int j = 0; j < CKB_COLS; j++) {
+                const ckb_cell_t *sc = &ckb_short[L - 1][i][j];
+                if (sc->type != CKB_ACT_MEDIA) continue;
+                reset(); E.layer = (uint8_t)L;
+                tap_for(i, j, 40);
+                CHECK(g_nmed == 2 && g_med[0].mask == CKB_MEDIA_MASK(sc->arg1) && g_med[1].mask == 0,
+                      "%s: media reports wrong (n=%zu mask=%04X)", ckb_short_names[L - 1][i][j], g_nmed, g_nmed ? g_med[0].mask : 0);
+                CHECK(g_nrep == 0, "%s: must not touch the keyboard channel", ckb_short_names[L - 1][i][j]);
+                n++;
+            }
+    }
+    CHECK(n >= 6, "only %d media cells found", n);
+    printf("      %d media cells checked\n", n);
+    // spot values (bit order of the report descriptor, see media_keys.py)
+    CHECK(CKB_MEDIA_MASK(CKB_MEDIA_VOLUME_UP) == 0x01 && CKB_MEDIA_MASK(CKB_MEDIA_VOLUME_DOWN) == 0x02 &&
+          CKB_MEDIA_MASK(CKB_MEDIA_MUTE) == 0x04 && CKB_MEDIA_MASK(CKB_MEDIA_PLAY) == 0x08 &&
+          CKB_MEDIA_MASK(CKB_MEDIA_NEXT_TRACK) == 0x20 && CKB_MEDIA_MASK(CKB_MEDIA_PREV_TRACK) == 0x40, "media bit values");
+    BEGIN("a media key held for a long time still fires on release only (no long action on a media cell)");
+    for (int L = 1; L <= CKB_MAX_LAYER; L++)
+        for (int i = 0; i < CKB_ROWS; i++)
+            for (int j = 0; j < CKB_COLS; j++)
+                if (L != CKB_GAMING_LAYER && ckb_short[L - 1][i][j].type == CKB_ACT_MEDIA && ckb_long[L - 1][i][j].type == CKB_ACT_NONE) {
+                    reset(); E.layer = (uint8_t)L;
+                    tap_for(i, j, 500);
+                    CHECK(g_nmed == 0, "blank long cell: the held media key sends nothing (Pi swallow), got %zu", g_nmed);
+                    return;
+                }
+}
+
+static void test_reboot_and_dropped(void)
+{
+    BEGIN("ACTION_REBOOT: hold 300 ms restarts once, release sends nothing; ACTION_SHUTDOWN / SSH print are ignored");
+    int r, c;
+    int L = 0;
+    for (int l = 1; l <= CKB_MAX_LAYER && !L; l++)
+        if (find(l, 1, CKB_ACT_ACTION, CKB_ACTION_REBOOT, &r, &c)) L = l;
+    CHECK(L > 0, "no ACTION_REBOOT in the keymap");
+    if (L) {
+        reset(); E.layer = (uint8_t)L;
+        uint32_t t0 = g_now;
+        press(r, c);
+        run_until(t0 + 290);
+        CHECK(g_reboots == 0, "rebooted too early");
+        run_until(t0 + 305);
+        CHECK(g_reboots == 1, "reboot count %d", g_reboots);
+        run_until(t0 + 900);
+        release(r, c);
+        CHECK(g_reboots == 1 && g_nrep == 0 && g_nmed == 0, "nothing else may happen");
+        reset(); E.layer = (uint8_t)L;
+        tap_for(r, c, 100);                              // a tap does not reboot
+        CHECK(g_reboots == 0, "a tap must not reboot");
+    }
+    BEGIN("no quick tap on any key of any layer reboots the board");
+    for (int l = 1; l <= CKB_MAX_LAYER; l++)
+        for (int i = 0; i < CKB_ROWS; i++)
+            for (int j = 0; j < CKB_COLS; j++) {
+                reset(); E.layer = (uint8_t)l;
+                tap_for(i, j, 40);
+                CHECK(g_reboots == 0, "tap on layer %d (%d,%d) rebooted", l, i, j);
+            }
+    BEGIN("dropped Pi-only entries do nothing");
+    int found = 0;
+    for (int l = 1; l <= CKB_MAX_LAYER; l++)
+        for (int d = 0; d < 2; d++)
+            if (find(l, 1, CKB_ACT_DROPPED, d, &r, &c)) {
+                reset(); E.layer = (uint8_t)l;
+                press(r, c); run_until(g_now + 400); release(r, c);
+                CHECK(g_reboots == 0 && g_nrep == 0 && g_nmed == 0, "dropped entry %d on layer %d must do nothing", d, l);
+                found++;
+            }
+    CHECK(found >= 2, "expected both dropped entries in the keymap, found %d", found);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Phase 6: mouse
+// ---------------------------------------------------------------------------------------------
+static uint32_t rnd(void);
+static int mkey(int arg1, int *r, int *c) { return find(2, 0, CKB_ACT_MOUSE, arg1, r, c); }
+static int skey(int level, int *r, int *c) { return find(2, 0, CKB_ACT_MOUSE_SPEED, level, r, c); }
+
+static void count_ms(uint32_t from, uint32_t to, int *n_x, int *n_y, int *n_wheel, int *n_pan)
+{
+    *n_x = *n_y = *n_wheel = *n_pan = 0;
+    for (size_t i = 0; i < g_nms; i++)
+        if (g_ms[i].t >= from && g_ms[i].t < to) {
+            *n_x += g_ms[i].x != 0; *n_y += g_ms[i].y != 0; *n_wheel += g_ms[i].wheel != 0; *n_pan += g_ms[i].pan != 0;
+        }
+}
+
+static void test_mouse_move_timing(void)
+{
+    BEGIN("mouse move: one report of +-10 every 10 ms while held (first one 1 ms after the press); stops on release");
+    int r, c;
+    CHECK(mkey(CKB_MOUSE_MOVE_RIGHT, &r, &c), "no MOVE_RIGHT on layer 2");
+    E.layer = 2;
+    uint32_t t0 = g_now;
+    press(r, c);
+    CHECK(g_nms == 0, "no report in the press scan itself");
+    run_until(t0 + 100);
+    CHECK(g_nms == 10, "expected 10 reports in 100 ms, got %zu", g_nms);
+    for (size_t i = 0; i < g_nms && i < 10; i++)
+        CHECK(g_ms[i].t == t0 + 1 + 10 * i && g_ms[i].buttons == 0 && g_ms[i].x == 10 && g_ms[i].y == 0 && g_ms[i].wheel == 0 && g_ms[i].pan == 0,
+              "report %zu wrong: t=+%u x=%d", i, (unsigned)(g_ms[i].t - t0), g_ms[i].x);
+    run_until(t0 + 500);                                // held for 500 ms: a mouse key has no long action
+    CHECK(g_nrep == 0, "a mouse key must not type anything (n=%zu)", g_nrep);
+    release(r, c);
+    size_t n = g_nms;
+    run_until(t0 + 1500);
+    CHECK(g_nms == n, "no reports after release (got %zu more)", g_nms - n);
+    CHECK(g_nrep == 0, "release of a mouse key must not type");
+    CHECK(!E.mouse.loop_on, "loop must end after 0.2 s without action");
+    // restart: immediately when the loop was off
+    press(r, c);
+    run_until(g_now + 1);
+    CHECK(g_ms[g_nms - 1].t == g_now && g_nms == n + 1, "restart must report 1 ms after the press");
+    release(r, c);
+}
+
+static void test_mouse_directions_and_diagonal(void)
+{
+    BEGIN("each direction has the right sign; a diagonal is TWO reports (X then Y), not one");
+    struct { int cmd; int x, y; } d[] = {
+        { CKB_MOUSE_MOVE_RIGHT, 10, 0 }, { CKB_MOUSE_MOVE_LEFT, -10, 0 }, { CKB_MOUSE_MOVE_DOWN, 0, 10 }, { CKB_MOUSE_MOVE_UP, 0, -10 } };
+    for (int i = 0; i < 4; i++) {
+        int r, c;
+        reset(); E.layer = 2;
+        CHECK(mkey(d[i].cmd, &r, &c), "key missing");
+        press(r, c); run_until(g_now + 12); release(r, c);
+        CHECK(g_nms >= 1 && g_ms[0].x == d[i].x && g_ms[0].y == d[i].y, "dir %d: got x=%d y=%d", i, g_nms ? g_ms[0].x : 0, g_nms ? g_ms[0].y : 0);
+    }
+    reset(); E.layer = 2;
+    int rr, rc, dr, dc;
+    mkey(CKB_MOUSE_MOVE_RIGHT, &rr, &rc); mkey(CKB_MOUSE_MOVE_DOWN, &dr, &dc);
+    press2(rr, rc, dr, dc);
+    run_until(g_now + 2);
+    CHECK(g_nms == 2 && g_ms[0].x == 10 && g_ms[0].y == 0 && g_ms[1].x == 0 && g_ms[1].y == 10 && g_ms[0].t == g_ms[1].t,
+          "diagonal = report X then report Y in the same pass (n=%zu)", g_nms);
+    release(rr, rc); release(dr, dc);
+}
+
+static void test_mouse_speed(void)
+{
+    BEGIN("MOUSE_SPEED_01/04 set the step while held; releasing resets to the DEFAULT 10");
+    int mr, mc, s1r, s1c, s4r, s4c;
+    CHECK(mkey(CKB_MOUSE_MOVE_RIGHT, &mr, &mc) && skey(1, &s1r, &s1c) && skey(4, &s4r, &s4c), "keys missing");
+    E.layer = 2;
+    press(s1r, s1c);
+    press(mr, mc);
+    run_until(g_now + 25);
+    CHECK(g_nms >= 2 && g_ms[0].x == 2, "speed 1 = step 2 (got %d)", g_nms ? g_ms[0].x : 0);
+    release(s1r, s1c);
+    size_t n = g_nms;
+    run_until(g_now + 25);
+    CHECK(g_nms > n && g_ms[g_nms - 1].x == 10, "after releasing the speed key the step is 10 (got %d)", g_ms[g_nms - 1].x);
+    press(s4r, s4c);
+    run_until(g_now + 25);
+    CHECK(g_ms[g_nms - 1].x == 50, "speed 4 = step 50 (got %d)", g_ms[g_nms - 1].x);
+    release(s4r, s4c);
+    // speed 4 held while moving, then 1 pressed on top: last one wins, release goes to 10 (not back to 4)
+    press(s4r, s4c); press(s1r, s1c); run_until(g_now + 15);
+    CHECK(g_ms[g_nms - 1].x == 2, "last speed key wins");
+    release(s1r, s1c); run_until(g_now + 15);
+    CHECK(g_ms[g_nms - 1].x == 10, "release goes to the default, not back to speed 4 (got %d)", g_ms[g_nms - 1].x);
+    release(s4r, s4c); release(mr, mc);
+}
+
+static void test_mouse_scroll(void)
+{
+    BEGIN("scroll: one report of +-2 every 210 ms (200 ms sleep + 10 ms); signs per direction");
+    struct { int cmd; int wheel, pan; } d[] = {
+        { CKB_MOUSE_SCROLL_DOWN, -2, 0 }, { CKB_MOUSE_SCROLL_UP, 2, 0 }, { CKB_MOUSE_SCROLL_LEFT, 0, -2 }, { CKB_MOUSE_SCROLL_RIGHT, 0, 2 } };
+    for (int i = 0; i < 4; i++) {
+        int r, c;
+        reset(); E.layer = 2;
+        CHECK(mkey(d[i].cmd, &r, &c), "key missing");
+        uint32_t t0 = g_now;
+        press(r, c);
+        run_until(t0 + 430);
+        release(r, c);
+        CHECK(g_nms == 3, "dir %d: expected 3 reports in 430 ms, got %zu", i, g_nms);
+        for (size_t k = 0; k < g_nms && k < 3; k++)
+            CHECK(g_ms[k].t == t0 + 1 + 210 * k && g_ms[k].wheel == d[i].wheel && g_ms[k].pan == d[i].pan && g_ms[k].x == 0 && g_ms[k].y == 0,
+                  "dir %d report %zu: t=+%u wheel=%d pan=%d", i, k, (unsigned)(g_ms[k].t - t0), g_ms[k].wheel, g_ms[k].pan);
+    }
+    BEGIN("scroll sleeps stall the whole loop: moving while scrolling reports the move every 210 ms only");
+    int mr, mc, sr, sc;
+    mkey(CKB_MOUSE_MOVE_RIGHT, &mr, &mc); mkey(CKB_MOUSE_SCROLL_DOWN, &sr, &sc);
+    E.layer = 2;
+    uint32_t t0 = g_now;
+    press2(mr, mc, sr, sc);
+    run_until(t0 + 430);
+    int nx, ny, nw, np;
+    count_ms(0, 0xFFFFFFFF, &nx, &ny, &nw, &np);
+    CHECK(nx == 3 && nw == 3, "x reports %d, wheel reports %d (both expected 3)", nx, nw);
+    release(mr, mc); release(sr, sc);
+}
+
+static void test_mouse_clicks(void)
+{
+    BEGIN("click: button report at once on press, zero report on release; movement carries the button (drag)");
+    int lr, lc, rr, rc, mr, mc;
+    CHECK(mkey(CKB_MOUSE_CLICK_LEFT, &lr, &lc) && mkey(CKB_MOUSE_CLICK_RIGHT, &rr, &rc) && mkey(CKB_MOUSE_MOVE_RIGHT, &mr, &mc), "keys");
+    E.layer = 2;
+    uint32_t t0 = g_now;
+    press(lr, lc);
+    CHECK(g_nms == 1 && g_ms[0].t == t0 && g_ms[0].buttons == 1 && !g_ms[0].x && !g_ms[0].y, "left press report in the press scan");
+    run_until(t0 + 300);
+    CHECK(g_nms == 1, "holding a click sends nothing more (n=%zu)", g_nms);
+    press(mr, mc);                                      // drag
+    run_until(g_now + 25);
+    CHECK(g_nms >= 3 && g_ms[g_nms - 1].buttons == 1 && g_ms[g_nms - 1].x == 10, "movement must carry buttons=1");
+    release(mr, mc);
+    release(lr, lc);
+    CHECK(g_ms[g_nms - 1].buttons == 0 && g_ms[g_nms - 1].x == 0, "release sends an all-zero report");
+    CHECK(g_nrep == 0, "a click must not type");
+    // the loop stays alive while a button is down, even idle for > 0.2 s
+    reset(); E.layer = 2;
+    press(lr, lc); run_until(g_now + 600);
+    CHECK(E.mouse.loop_on, "loop must keep running while a button is held");
+    release(lr, lc); run_until(g_now + 500);
+    CHECK(!E.mouse.loop_on, "loop ends after the button is released and 0.2 s pass");
+
+    BEGIN("right button pressed while left is down REPLACES the state (left is lost); any release sends zero (Pi)");
+    reset(); E.layer = 2;
+    press(lr, lc); press(rr, rc);
+    CHECK(g_nms == 2 && g_ms[0].buttons == 1 && g_ms[1].buttons == 2, "press reports");
+    press(mr, mc);                                      // movement now carries ONLY the right button
+    run_until(g_now + 12);
+    CHECK(g_ms[g_nms - 1].x == 10 && g_ms[g_nms - 1].buttons == 2, "drag after right-over-left carries buttons=2 (got %d)", g_ms[g_nms - 1].buttons);
+    release(mr, mc);
+    release(rr, rc);
+    CHECK(g_ms[g_nms - 1].buttons == 0 && E.mouse.buttons_state == 0, "releasing right clears everything, left included");
+    release(lr, lc);
+}
+
+static void test_mouse_independent_of_layer_switch_freeze(void)
+{
+    BEGIN("the mouse keeps moving while SwitchLayer's sleep freezes the key scan (separate thread on the Pi)");
+    int r, c;
+    mkey(CKB_MOUSE_MOVE_RIGHT, &r, &c);
+    E.layer = 2;
+    press(r, c);
+    run_until(g_now + 20);
+    size_t n = g_nms;
+    E.frozen = true; E.frozen_until = g_now + 100;
+    run_until(g_now + 100);
+    CHECK(g_nms - n >= 9, "mouse must keep reporting during the freeze (got %zu in 100 ms)", g_nms - n);
+    release(r, c);
+}
+
+static void test_mouse_stuck_safety(void)
+{
+    BEGIN("safety (not in the Pi): mouse key released after a layer change cannot leave the cursor running");
+    int r, c;
+    mkey(CKB_MOUSE_MOVE_RIGHT, &r, &c);
+    E.layer = 2;
+    press(r, c);
+    run_until(g_now + 30);
+    E.layer = 1;                                        // layer changed while the key is held
+    release(r, c);                                      // release looks up layer 1 (Pi quirk): not a mouse cell
+    size_t n = g_nms;
+    run_until(g_now + 300);
+    CHECK(g_nms == n && !ckb_mouse_active(&E.mouse), "mouse must stop when no key is down any more (extra %zu)", g_nms - n);
+
+    reset(); E.layer = 2;
+    int lr, lc;
+    mkey(CKB_MOUSE_CLICK_LEFT, &lr, &lc);
+    press(lr, lc);
+    E.layer = 1;
+    release(lr, lc);
+    CHECK(g_ms[g_nms - 1].buttons == 0 && E.mouse.buttons_state == 0, "stuck button must be released");
+}
+
+static void test_mouse_stress(void)
+{
+    BEGIN("stress (mouse keys on layer 2, 20000 random steps): bounded values, everything stops when released");
+    int pos[12][2], np = 0;
+    for (int i = 0; i < CKB_ROWS; i++)
+        for (int j = 0; j < CKB_COLS; j++) {
+            int t = ckb_short[1][i][j].type;
+            if (t == CKB_ACT_MOUSE || t == CKB_ACT_MOUSE_SPEED) { pos[np][0] = i; pos[np][1] = j; np++; }
+        }
+    CHECK(np == 12, "expected 12 mouse keys on layer 2, got %d", np);
+    int down[12] = { 0 };
+    E.layer = 2;
+    for (int step = 0; step < 20000; step++) {
+        int k = (int)(rnd() % (uint32_t)np);
+        if (down[k]) { release(pos[k][0], pos[k][1]); down[k] = 0; } else { press(pos[k][0], pos[k][1]); down[k] = 1; }
+        run_until(g_now + 1 + rnd() % 300);
+        if (g_nms > 150000) g_nms = 0;
+        if (step % 40 == 39) {
+            for (int q = 0; q < np; q++) if (down[q]) { release(pos[q][0], pos[q][1]); down[q] = 0; }
+            run_until(g_now + 100);
+            size_t n = g_nms;
+            run_until(g_now + 500);
+            CHECK(g_nms == n && !ckb_mouse_active(&E.mouse), "step %d: mouse still active after releasing everything", step);
+            CHECK(g_nms == 0 || g_ms[g_nms - 1].buttons == 0, "step %d: button left pressed", step);
+            CHECK(!E.mouse.loop_on, "step %d: loop did not end", step);
+            g_nms = 0;
+        }
+    }
+    int bad = 0;
+    for (size_t i = 0; i < g_nms; i++)
+        if (g_ms[i].x < -50 || g_ms[i].x > 50 || g_ms[i].y < -50 || g_ms[i].y > 50 || g_ms[i].wheel < -2 || g_ms[i].wheel > 2 || g_ms[i].pan < -2 || g_ms[i].pan > 2) bad++;
+    CHECK(bad == 0, "%d reports with out-of-range values", bad);
+}
+
 // ---------------------------------------------------------------------------------------------
 // randomized stress
 // ---------------------------------------------------------------------------------------------
@@ -444,6 +900,20 @@ int main(int argc, char **argv)
     test_one_handed();
     test_gaming_layer();
     test_gaming_exit_safety();
+    test_function_and_shortcut_cells();
+    test_combo_values();
+    test_combo_with_held_modifier();
+    test_combo_consumes_armed_modifier();
+    test_media_keys();
+    test_reboot_and_dropped();
+    test_mouse_move_timing();
+    test_mouse_directions_and_diagonal();
+    test_mouse_speed();
+    test_mouse_scroll();
+    test_mouse_clicks();
+    test_mouse_independent_of_layer_switch_freeze();
+    test_mouse_stuck_safety();
+    test_mouse_stress();
     test_stress_typing();
     test_stress_all_keys();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);

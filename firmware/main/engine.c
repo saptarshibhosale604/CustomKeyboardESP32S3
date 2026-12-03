@@ -6,6 +6,7 @@
 #include "hid_transport.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,28 +31,55 @@ static void engine_log(void *ctx, const char *line)
 // ---- HID build: reports go through a FIFO so that a release is never dropped when the endpoint is busy
 #define REPORT_FIFO_DEPTH 128
 
-static uint8_t  s_fifo[REPORT_FIFO_DEPTH][8];
-static uint16_t s_head, s_count;
-static bool     s_warned_unmounted;
+typedef struct {
+    hid_channel_t ch;
+    uint8_t       len;
+    uint8_t       data[8];
+} fifo_entry_t;
 
-static void out_kbd(void *ctx, const uint8_t report[8])
+static fifo_entry_t s_fifo[REPORT_FIFO_DEPTH];
+static uint16_t     s_head, s_count;
+static bool         s_warned_unmounted;
+
+static void fifo_push(hid_channel_t ch, const uint8_t *data, uint8_t len)
 {
-    (void)ctx;
     if (s_count >= REPORT_FIFO_DEPTH) {
         ESP_LOGE(TAG, "report FIFO full, report dropped");
         return;
     }
-    uint16_t tail = (uint16_t)((s_head + s_count) % REPORT_FIFO_DEPTH);
-    for (int i = 0; i < 8; i++) {
-        s_fifo[tail][i] = report[i];
+    fifo_entry_t *e = &s_fifo[(s_head + s_count) % REPORT_FIFO_DEPTH];
+    e->ch = ch;
+    e->len = len;
+    for (uint8_t i = 0; i < len; i++) {
+        e->data[i] = data[i];
     }
     s_count++;
+}
+
+static void out_kbd(void *ctx, const uint8_t report[8])
+{
+    (void)ctx;
+    fifo_push(HID_CH_KEYBOARD, report, 8);
+}
+
+static void out_mouse(void *ctx, uint8_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan)
+{
+    (void)ctx;
+    const uint8_t rep[5] = { buttons, (uint8_t)x, (uint8_t)y, (uint8_t)wheel, (uint8_t)pan };
+    fifo_push(HID_CH_MOUSE, rep, 5);
+}
+
+static void out_media(void *ctx, uint16_t mask)
+{
+    (void)ctx;
+    const uint8_t rep[2] = { (uint8_t)(mask & 0xFF), (uint8_t)(mask >> 8) };   // little endian, like the Pi
+    fifo_push(HID_CH_MEDIA, rep, 2);
 }
 
 static void drain_reports(void)
 {
     while (s_count > 0) {
-        hid_send_result_t res = hid_try_send(HID_CH_KEYBOARD, s_fifo[s_head], 8);
+        hid_send_result_t res = hid_try_send(s_fifo[s_head].ch, s_fifo[s_head].data, s_fifo[s_head].len);
         if (res == HID_SEND_BUSY) {
             return;                                     // try again on the next tick
         }
@@ -76,8 +104,35 @@ static void out_kbd(void *ctx, const uint8_t report[8])
              report[2], report[3], report[4], report[5], report[6], report[7]);
 }
 
+static void out_media(void *ctx, uint16_t mask)
+{
+    (void)ctx;
+    ESP_LOGI(TAG, "[HID] media mask=0x%04X", mask);
+}
+
+// Mouse movement is ~100 reports/s per direction: log every 20th plain move, all clicks and scrolls.
+static void out_mouse(void *ctx, uint8_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan)
+{
+    (void)ctx;
+    static uint8_t last_buttons;
+    static unsigned n;
+    if (buttons != last_buttons || wheel != 0 || pan != 0 || (x == 0 && y == 0) || (++n % 20) == 0) {
+        ESP_LOGI(TAG, "[HID] mouse buttons=0x%02X x=%d y=%d wheel=%d pan=%d", buttons, x, y, wheel, pan);
+    }
+    last_buttons = buttons;
+}
+
 static void drain_reports(void) {}
 #endif
+
+// ACTION_REBOOT (PiReboot on the Pi): restart the board; the host sees a disconnect and re-enumerates.
+static void out_reboot(void *ctx)
+{
+    (void)ctx;
+    ESP_LOGW(TAG, "ACTION_REBOOT: restarting");
+    vTaskDelay(pdMS_TO_TICKS(50));                      // let the log line out
+    esp_restart();
+}
 
 static void engine_task(void *arg)
 {
@@ -115,7 +170,7 @@ void engine_start(void)
         ESP_LOGE(TAG, "matrix init failed, engine not started");
         return;
     }
-    const ckb_out_t out = { .kbd = out_kbd, .log = engine_log, .ctx = NULL };
+    const ckb_out_t out = { .kbd = out_kbd, .media = out_media, .reboot = out_reboot, .mouse = out_mouse, .log = engine_log, .ctx = NULL };
     ckb_engine_init(&s_engine, &out);
     xTaskCreate(engine_task, "engine", 4096, queue, 5, NULL);
 }

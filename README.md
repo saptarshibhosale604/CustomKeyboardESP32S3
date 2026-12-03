@@ -54,10 +54,10 @@ CustomKeyboardESP32S3/
 |-------|-------|--------|
 | 0 | Decisions & Hardware (Pin Strategy) | ✅ **COMPLETED** |
 | 1 | USB HID Bring-up (BOOT button types 'a') | ✅ **VERIFIED ON HARDWARE** |
-| 2 | Matrix Scanner | 🔄 **IN PROGRESS** |
-| 3 | Keymap Generator + Validation | ⏳ Pending |
-| 4 | Core Engine | ⏳ Pending |
-| 5 | Media, Combos, System Actions | ⏳ Pending |
+| 2 | Matrix Scanner | ✅ **VERIFIED ON HARDWARE** (debug build) |
+| 3 | Keymap Generator + Validation | ✅ **DONE** (host-side verified, no hardware needed) |
+| 4 | Core Engine | ✅ **VERIFIED ON HARDWARE** |
+| 5 | Media / Function Combos / System Actions | 🔄 **IMPLEMENTED** (host-side verified; hardware acceptance pending) |
 | 6 | Mouse | ⏳ Pending |
 | 7 | Gaming Layer, Macros | ⏳ Pending |
 | 8 | Hardening & Polish | ⏳ Pending |

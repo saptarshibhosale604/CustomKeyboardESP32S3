@@ -5,7 +5,7 @@ Build and run the host-side engine tests (Phase 4, no hardware):
     python tools/test_engine.py          # quiet
     python tools/test_engine.py -v       # also print every engine log line
 
-Compiles main/engine_core.c + tools/test_engine_host.c with the host C compiler (gcc/clang/cc),
+Compiles main/engine_core.c + main/mouse_core.c + tools/test_engine_host.c with the host C compiler (gcc/clang/cc),
 with AddressSanitizer + UBSan when the compiler supports them. Needs main/keymap_generated.h
 (run tools/gen_keymap.py first). Exit code = the test program's.
 """
@@ -28,7 +28,7 @@ def main():
         print("test_engine: main/keymap_generated.h missing; run python tools/gen_keymap.py first")
         return 2
     base = [cc, "-std=gnu17", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-sign-compare", "-g",
-            "-I", str(MAIN), str(HERE / "test_engine_host.c"), str(MAIN / "engine_core.c")]
+            "-I", str(MAIN), str(HERE / "test_engine_host.c"), str(MAIN / "engine_core.c"), str(MAIN / "mouse_core.c")]
     with tempfile.TemporaryDirectory() as d:
         exe = str(Path(d) / ("test_engine.exe" if sys.platform == "win32" else "test_engine"))
         for san in (["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"], []):

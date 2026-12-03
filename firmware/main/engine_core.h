@@ -8,10 +8,14 @@
 // once per event and once per millisecond (one iteration of the Pi's MainLoop).
 //
 // Implemented in Phase 4: KEY, MODIFIER (hold), ONE_SHOT_MOD, ONE_HANDED_MOD, LAYER_*, gaming layer.
-// FUNCTION / SHORTCUT / PRINT / SPECIAL / MEDIA / MOUSE / FK / ACTION / DROPPED cells are recognised
-// (a long one still swallows the tap, like on the Pi) but only log "not implemented yet".
+// Implemented in Phase 5: FUNCTION, SHORTCUT, MEDIA, ACTION_REBOOT (the Pi-only DROPPED entries are no-ops).
+// Implemented in Phase 6: MOUSE_* and MOUSE_SPEED_* (mouse_core.c).
+// PRINT / SPECIAL / FK cells are recognised (a long one still swallows the tap, like on the Pi)
+// but only log "not implemented yet" (Phase 7).
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "mouse_core.h"
 
 #define CKB_ENGINE_ROWS            4
 #define CKB_ENGINE_COLS            10
@@ -23,6 +27,9 @@
 
 typedef struct {
     void (*kbd)(void *ctx, const uint8_t report[8]);   // one keyboard HID report (Keyboard._send_report)
+    void (*media)(void *ctx, uint16_t mask);           // one consumer report, report ID 3 (Media._send_report)
+    void (*reboot)(void *ctx);                         // ACTION_REBOOT (PiReboot)
+    ckb_mouse_report_fn mouse;                         // one relative mouse report, report ID 2
     void (*log)(void *ctx, const char *line);          // optional, one line without newline
     void *ctx;
 } ckb_out_t;
@@ -48,6 +55,8 @@ typedef struct ckb_engine {
     bool     pressed[CKB_ENGINE_ROWS][CKB_ENGINE_COLS];      // `pressed`: as of the last normal-layer scan
     bool     long_sent[CKB_ENGINE_ROWS][CKB_ENGINE_COLS];    // longSent
     uint32_t press_time[CKB_ENGINE_ROWS][CKB_ENGINE_COLS];   // pressTime
+
+    ckb_mouse_t mouse;          // mouseManager.py state (the Pi runs it in its own thread)
 
     // gaming layer (UpdateKeyboardGamingLayer)
     bool     game_state[CKB_ENGINE_ROWS][CKB_ENGINE_COLS];   // matrixStateGamingLayer

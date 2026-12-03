@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "usb_descriptors.c" "hid_transport.c" "matrix.c" "engine.c" "engine_core.c"
+    SRCS "main.c" "usb_descriptors.c" "hid_transport.c" "matrix.c" "engine.c" "engine_core.c" "mouse_core.c"
     INCLUDE_DIRS "."
     REQUIRES driver esp_timer
 )
