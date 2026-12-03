@@ -166,6 +166,7 @@ Verified (Phase 6, on hardware, user-reported 2026-12-03): the real ESP-IDF buil
 Verified (Phase 7, host-side only, 2026-12-03): `engine_core.c` + `mouse_core.c` + the expanded `tools/test_engine_host.c` compile with host GCC (`-Werror`) and pass 818,308 checks, 0 failed. Coverage includes both PRINT arrow combos, SPECIAL_GRAVE repeat, SPECIAL_TEST, safe SPECIAL_QUIT handling, and the complete FK_VALO timed sequence (2 s A, 1 s wait, 300 ms left click, 1 s wait, 2 s D), ordinary typing while the macro key is held, and final keyboard/mouse release. Existing gaming-layer tests verify immediate press reports, row-major 6-key cap, and release/exit safety.
 NOT verified (Phase 7): real ESP-IDF build and Phase 7 hardware acceptance. ESP-IDF is not available in the host environment used for this session; run `idf.py build` and the Phase 7 hardware checklist on the XIAO.
 Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correct); LED polarity; Phase 2 detail items not recorded as measured: the other 37 positions individually, 3-key ghost test.
+Reviewed, NOT hardware-verified (Phase 9, 2026-12-03): `hid_transport.c`'s BLE path (controller/Bluedroid/GAP/GATTS init, advertising, Just Works pairing, the BLE TX queue/task) was checked line-by-line against Espressif's official `esp_hid_device` BLE example - GATTS callback registration order, report-map reuse, and disconnect/re-advertise handling all match. No ESP-IDF toolchain or BLE-capable host was available in this session, so pairing, bonding/reconnect, and on-air report delivery remain unverified; run the Phase 9 hardware acceptance checklist on the XIAO ESP32-S3.
 
 ---
 
@@ -182,6 +183,7 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | 6 | Mouse | **DONE, verified on hardware** (user-reported: the Phase 6 hardware acceptance checklist passed, 2026-12-03; see the Phase 6 section) |
 | 7 | Gaming layer, macros, special keys | **IMPLEMENTED, host-side verified; hardware acceptance pending** (`engine_core.c/.h`, `tools/test_engine_host.c`; see the Phase 7 section) |
 | 8 | Hardening & polish | not started |
+| 9 | Bluetooth Low Energy HID transport | **IMPLEMENTED, host-side reviewed; hardware acceptance pending** (`hid_transport.c` BLE path, `MODE_USB`/`MODE_BT` mode switch persisted in NVS; reviewed against Espressif's `esp_hid_device` example, see the Phase 9 section) |
 
 ---
 
@@ -392,6 +394,34 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 - Optional: remote wakeup, LED from host lock state (`tud_hid_set_report_cb`).
 **Kickoff prompt:** "Phase 8: review the whole project for stuck keys, queue overflow and suspend/resume handling; here is the code [attach]."
 
+### Phase 9 - Bluetooth Low Energy HID transport
+**Goal:** add a BLE HID path alongside USB, selectable at runtime, without touching the engine, keymap, or report formats (D2 is superseded for this phase: BLE is now in scope).
+**Load:** `main/hid_transport.h/.c`, `main/hid_report_desc.h`, `main/engine_core.h/.c` (MODE action), `main/engine.c` (`out_mode`), `main/main.c`, `sdkconfig.defaults`.
+**Tasks:**
+1. `hid_transport.c`: init the BLE-only controller (classic BT memory released), Bluedroid, GAP + GATTS callbacks, Just Works pairing with bonding (`ESP_IO_CAP_NONE` + `ESP_LE_AUTH_BOND` - no display/input for a passkey), advertising data/params, and `esp_hidd_dev_init()` reusing the existing 169-byte report map so USB and BLE share one descriptor.
+2. A dedicated FreeRTOS queue + TX task so `esp_hidd_dev_input_set()` (which waits for the GATT notify confirmation under Bluedroid) never blocks the matrix/engine task - the BLE equivalent of the USB report FIFO.
+3. `MODE_USB` / `MODE_BT` keymap cells (layer 6, row 1, cols 0-1) resolve to a new `CKB_ACT_MODE` action; tapping one saves the choice to NVS (`hid_mode`) and reboots. `main.c` reads it at boot (missing/invalid -> USB) and starts either TinyUSB or `hid_transport_init_ble()`.
+4. Re-advertise and clear the pending TX queue on `ESP_HIDD_DISCONNECT_EVENT` so a host reconnect doesn't see stale queued reports.
+**Acceptance:** the board advertises as "CustomKeyboard" over BLE when in BT mode; a host can pair (Just Works) and receive keyboard/mouse/media reports identical in content to the USB path; switching mode via `MODE_USB`/`MODE_BT` persists across reboots; disconnect/reconnect does not require re-flashing or lose key events beyond the queue depth.
+**Pitfalls:** registering the GATTS callback after `esp_hidd_dev_init()` (must be before); blocking the engine task on a BLE send; forgetting to clear queued reports on disconnect (stale key-up/down on reconnect); classic BT memory not released, wasting RAM on an ESP32-S3 that only needs BLE.
+**Kickoff prompt:** "Phase 9: add a BLE HID transport alongside USB, selectable at runtime via MODE_USB/MODE_BT, reusing the existing HID report descriptor; files attached."
+
+**Status: IMPLEMENTED, host-side reviewed (2026-12-03) against Espressif's `esp_hid_device` BLE example. Hardware acceptance pending.**
+- Files: `main/hid_transport.h/.c` (+`hid_transport_init_ble`, BLE TX queue/task, GAP/GATTS callbacks, advertising), `main/engine_core.h/.c` (`CKB_ACT_MODE`, `ckb_mode_e`), `main/engine.c` (`out_mode`: NVS write + `esp_restart()`), `main/main.c` (`load_hid_mode()` from NVS, branches to TinyUSB or `hid_transport_init_ble()`), `main/CMakeLists.txt` (+`bt esp_hid nvs_flash` component requirements), `sdkconfig.defaults` (+Bluedroid/BLE/GATTS/SMP Kconfig, NimBLE explicitly off), `tools/gen_keymap.py` (MODE_USB/MODE_BT overlay cells, `ckb_mode_e` enum emission).
+- Reviewed against Espressif's official BLE HID example: GATTS callback registered before `esp_hidd_dev_init()` (correct order), advertising restarted on disconnect (matches), report map reused as-is for both transports (no duplicate/second descriptor).
+- Known deviation (deliberate, like the Pi-mirroring deviations in Phases 4-6): Just Works pairing (`ESP_IO_CAP_NONE`) instead of the passkey/MITM-protected bonding (`ESP_LE_AUTH_REQ_SC_MITM_BOND` + `ESP_IO_CAP_IO`) used in Espressif's reference example. Appropriate for a keyboard with no display to show a passkey, but offers no protection against an active MITM during initial pairing.
+- Two independently-defined enums currently happen to share values: `ckb_mode_e` (`CKB_MODE_USB`/`CKB_MODE_BT`, generated keymap header) and `hid_mode_t` (`HID_MODE_USB`/`HID_MODE_BLE`, `hid_transport.h`), both 0/1. Works today; a future edit to one without the other would silently break mode persistence. Consider making one canonical.
+
+**Hardware acceptance checklist (to run):**
+1. Fresh flash, default boot: device enumerates as USB HID ("CustomKeyboard ESP32-S3") exactly as before this phase; typing/mouse/media all still work over USB.
+2. Tap `MODE_BT` (layer 6, row 1, col 1): board reboots; debug/verbose log shows "Starting in Bluetooth Low Energy HID mode" and "BLE HID transport initialised; waiting for host pairing".
+3. Pair from a phone/laptop: device "CustomKeyboard" appears in the BLE scan list, pairs via Just Works (no PIN prompt), and bonds (reconnects automatically after moving out/in of range without re-pairing).
+4. Typing, mouse movement/clicks/scroll, and media keys all produce the same host-side behavior over BLE as they do over USB (same reports, same keymap).
+5. Tap `MODE_USB` while in BT mode: board reboots back into USB mode; BLE advertising stops; USB HID resumes.
+6. Disconnect the BLE host (turn off Bluetooth on it) and reconnect: advertising resumes automatically, no stuck/duplicate key events appear on reconnect.
+7. Power-cycle the board while in BT mode: it boots directly back into BLE mode (confirms the NVS-persisted `hid_mode` survives a cold boot, not just a warm `esp_restart()`).
+8. Battery/latency not required for acceptance, but note subjectively: any noticeable input lag over BLE vs. USB (BLE connection interval affects this; not yet tuned/measured).
+
 ---
 
 ## 9. Decision log (append, don't rewrite)
@@ -431,6 +461,7 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
 | D32 | `FK_VALO` is a non-blocking timed state machine: A 2 s, wait 1 s, left click 300 ms, wait 1 s, D 2 s | 2026-12-03 | preserves the original `Fk_valo()` timing without sleeping in the engine; overlapping macro requests are ignored |
 | D33 | Macro-held keyboard usages are overlaid on normal keyboard reports; macro mouse click bypasses the no-key-down mouse safety only while its click phase is active | 2026-12-03 | lets ordinary typing continue during FK_VALO and prevents the safety net from cancelling the macro click |
 | D34 | PRINT uses generated combo steps; SPECIAL_GRAVE repeats 3 times; SPECIAL_TEST logs; SPECIAL_QUIT_KEYBOARD is a no-op on ESP32 | 2026-12-03 | mirrors source semantics where possible; there is no firmware process to exit |
+| D35 | D2 superseded: BLE HID added as a second transport (Phase 9), selectable at runtime via `MODE_USB`/`MODE_BT` and persisted in NVS; Just Works pairing (`ESP_IO_CAP_NONE` + bonding) chosen over passkey/MITM bonding because the keyboard has no display | 2026-12-03 | reviewed against Espressif's `esp_hid_device` BLE example; USB remains the default on a fresh device |
 
 ## 10. Open questions
 - ~~Pin strategy (Phase 0, blocks Phase 2).~~ Resolved: Option A (D5, D7).
@@ -446,6 +477,10 @@ Unverified: D0-D10 GPIO map (matrix works, so the pins used are evidently correc
   4. Not worth it: a USB-UART adapter (no free pin), Wi-Fi/BLE logging (heavy, conflicts with the Phase 8 Bluetooth work).
   Until decided: use the no-USB debug build (D10); the engine core is also testable on the host (`python tools/test_engine.py`).
 - Do you need keyboard boot-protocol (BIOS/bootloader use)? The composite single-interface descriptor does not support it; would need a separate keyboard interface.
+- Phase 9: is Just Works pairing (no MITM protection) acceptable long-term, or should this move to passkey/MITM-protected bonding (`ESP_LE_AUTH_REQ_SC_MITM_BOND` + `ESP_IO_CAP_IO`) the way Espressif's own example does? Would need either a fixed on-device passkey display (no display exists today) or a different IO capability.
+- Phase 9: `ckb_mode_e` (generated keymap header) and `hid_mode_t` (`hid_transport.h`) are two separate enums that currently happen to share values (USB=0, BT=1). Worth collapsing into one canonical definition before a future edit desyncs them.
+- Phase 9: not yet tested on real hardware - pairing, reconnection, and report delivery over BLE all need the hardware acceptance checklist run on the XIAO ESP32-S3.
+- Phase 8 vs 9 ordering: Phase 8 (hardening) was "not started" when Phase 9 (BLE) was implemented; some Phase 8 items (queue overflow handling, suspend/detach safety) likely also apply to the new BLE TX queue/task and should be revisited together.
 
 ## 11. End-of-session checklist
 - [ ] Code builds with `idf.py build`

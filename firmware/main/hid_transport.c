@@ -66,20 +66,25 @@ static const esp_hid_device_config_t s_ble_hid_config = {
     .report_maps_len = 1,
 };
 
-static uint8_t s_hid_service_uuid[2] = { 0x12, 0x18 }; // HID service UUID 0x1812, little endian
 static esp_ble_adv_data_t s_adv_data = {
     .set_scan_rsp = false,
     .include_name = true,
-    .include_txpower = true,
-    .min_interval = 0x0006,
-    .max_interval = 0x0006,
+    .include_txpower = false,         // legacy (BLE 4.2) advertising is capped at 31 bytes total;
+    .min_interval = 0,                 // dropping TX power + the preferred-connection-interval field
+    .max_interval = 0,                 // (0 = none advertised) brings this under the limit. The
+                                        // central still negotiates its own connection interval
+                                        // without this hint.
     .appearance = ESP_HID_APPEARANCE_KEYBOARD,
     .manufacturer_len = 0,
     .p_manufacturer_data = NULL,
     .service_data_len = 0,
     .p_service_data = NULL,
-    .service_uuid_len = sizeof(s_hid_service_uuid),
-    .p_service_uuid = s_hid_service_uuid,
+    // esp_ble_adv_data_t.service_uuid_len/p_service_uuid is validated by Bluedroid as a list of
+    // 128-bit UUIDs (length must be a multiple of 16); it cannot carry the HID service's 16-bit
+    // UUID (0x1812) and passing 2 here makes esp_ble_gap_config_adv_data() fail ESP_ERR_INVALID_ARG.
+    // The HID service is still fully discoverable via GATT service discovery once connected.
+    .service_uuid_len = 0,
+    .p_service_uuid = NULL,
     .flag = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT,
 };
 
